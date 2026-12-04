@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use crate::models::undo::{UndoStackChanged, UndoSummary};
+
 /// Spec §6: the last 50 undoable operations per repository.
 pub const MAX_DEPTH: usize = 50;
 
@@ -66,6 +68,48 @@ impl UndoJournal {
         Some(entry)
     }
 
+    /// The entry an undo would act on.
+    pub fn undo_top_mut(&mut self) -> Option<&mut JournalEntry> {
+        let top = self.cursor.checked_sub(1)?;
+        self.entries.get_mut(top)
+    }
+
+    /// The entry a redo would act on.
+    pub fn redo_next_mut(&mut self) -> Option<&mut JournalEntry> {
+        self.entries.get_mut(self.cursor)
+    }
+
+    /// Label of the entry linked to the saved discard `id`, if it is still on the stack.
+    pub fn label_of_discard(&self, id: &str) -> Option<String> {
+        self.entries
+            .iter()
+            .find(|e| e.saved_discard_id.as_deref() == Some(id))
+            .map(|e| e.label.clone())
+    }
+
+    pub fn summary(&self) -> UndoSummary {
+        let undo = self.cursor.checked_sub(1).and_then(|i| self.entries.get(i));
+        let redo = self.entries.get(self.cursor);
+        UndoSummary {
+            undo_label: undo.map(|e| e.label.clone()),
+            redo_label: redo.map(|e| e.label.clone()),
+            undo_kind: undo.map(|e| e.kind),
+            redo_kind: redo.map(|e| e.kind),
+        }
+    }
+
+    /// The `undo-stack-changed` payload for this journal, kept at `path`.
+    pub fn changed_event(&self, path: &str) -> UndoStackChanged {
+        let summary = self.summary();
+        UndoStackChanged {
+            path: path.to_owned(),
+            undo_label: summary.undo_label,
+            redo_label: summary.redo_label,
+            undo_kind: summary.undo_kind,
+            redo_kind: summary.redo_kind,
+        }
+    }
+
     /// Removes the entry linked to a saved discard; `false` when none is.
     pub fn remove_by_discard_id(&mut self, id: &str) -> bool {
         let Some(index) = self
@@ -119,6 +163,43 @@ impl UndoJournals {
         };
         let mut journal = journal.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut journal)
+    }
+}
+
+/// Where `undo-stack-changed` goes: the app handle in production, a recorder in tests.
+pub trait StackEvents {
+    fn stack_changed(&self, event: UndoStackChanged);
+}
+
+/// Records a completed operation on the stack of `path`: pushes `entry`, which clears
+/// the redo half, and emits the new labels.
+pub fn record(journals: &UndoJournals, path: &str, entry: JournalEntry, events: &impl StackEvents) {
+    let event = journals.with(Path::new(path), |j| {
+        j.push(entry);
+        j.changed_event(path)
+    });
+    events.stack_changed(event);
+}
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct RecordedEvents(Mutex<Vec<UndoStackChanged>>);
+
+#[cfg(test)]
+impl RecordedEvents {
+    pub fn all(&self) -> Vec<UndoStackChanged> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn clear(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+#[cfg(test)]
+impl StackEvents for RecordedEvents {
+    fn stack_changed(&self, event: UndoStackChanged) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(event);
     }
 }
 
@@ -307,5 +388,90 @@ mod tests {
         assert!(!journal.drop_pending());
 
         assert_eq!(journal.labels(), ["one"]);
+    }
+
+    // --- record ---------------------------------------------------------
+
+    fn summary_of(
+        path: &str,
+        undo: Option<(&str, OperationKind)>,
+        redo: Option<(&str, OperationKind)>,
+    ) -> UndoStackChanged {
+        UndoStackChanged {
+            path: path.into(),
+            undo_label: undo.map(|(l, _)| l.to_owned()),
+            redo_label: redo.map(|(l, _)| l.to_owned()),
+            undo_kind: undo.map(|(_, k)| k),
+            redo_kind: redo.map(|(_, k)| k),
+        }
+    }
+
+    #[test]
+    fn recording_pushes_the_entry_and_emits_the_new_labels_for_its_path() {
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        record(&journals, "C:/work/a", entry("Commit \"Fix\""), &events);
+
+        assert_eq!(
+            journals.with(Path::new("C:/work/a"), |j| j.labels()),
+            ["Commit \"Fix\""]
+        );
+        assert_eq!(
+            events.all(),
+            [summary_of(
+                "C:/work/a",
+                Some(("Commit \"Fix\"", OperationKind::Commit)),
+                None
+            )]
+        );
+    }
+
+    #[test]
+    fn recording_clears_the_redo_half_and_the_event_says_so() {
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+        let path = Path::new("C:/work/a");
+        journals.with(path, |j| {
+            j.push(entry("one"));
+            j.step_back();
+        });
+
+        record(
+            &journals,
+            "C:/work/a",
+            JournalEntry::new(OperationKind::BranchCreate, "Create branch x", Vec::new()),
+            &events,
+        );
+
+        assert_eq!(journals.with(path, |j| j.labels()), ["Create branch x"]);
+        assert_eq!(
+            journals.with(path, |j| j.redo_label().map(str::to_owned)),
+            None
+        );
+        assert_eq!(
+            events.all(),
+            [summary_of(
+                "C:/work/a",
+                Some(("Create branch x", OperationKind::BranchCreate)),
+                None
+            )]
+        );
+    }
+
+    #[test]
+    fn recording_on_one_path_leaves_every_other_stack_alone() {
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+        journals.with(Path::new("C:/work/b"), |j| j.push(entry("on b")));
+
+        record(&journals, "C:/work/a", entry("on a"), &events);
+
+        assert_eq!(
+            journals.with(Path::new("C:/work/b"), |j| j.labels()),
+            ["on b"]
+        );
+        let paths: Vec<String> = events.all().into_iter().map(|e| e.path).collect();
+        assert_eq!(paths, ["C:/work/a"]);
     }
 }

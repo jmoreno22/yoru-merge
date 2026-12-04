@@ -116,6 +116,14 @@ pub fn run() {
             commands::ai::generate_commit_message,
             commands::ai::test_ai_provider,
             commands::ai::preview_ai_prompt,
+            commands::undo::undo,
+            commands::undo::redo,
+            commands::undo::undo_summary,
+            commands::undo::preview_discard,
+            commands::undo::list_saved_discards,
+            commands::undo::saved_discard_diff,
+            commands::undo::restore_saved_discard,
+            commands::undo::delete_saved_discard,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

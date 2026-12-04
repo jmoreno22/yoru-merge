@@ -24,4 +24,5 @@ pub mod staging;
 pub mod stash;
 pub mod system;
 pub mod tags;
+pub mod undo;
 pub mod watcher;

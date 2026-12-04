@@ -7,12 +7,15 @@
 
 use std::path::Path;
 
-use super::discards;
-use super::entry::{FileContent, JournalEntry, OperationKind, RefPosition};
+use git2::{ObjectType, Oid};
+
+use super::discards::{self, RestoreOutcome};
+use super::entry::{FileContent, FileFingerprint, JournalEntry, OperationKind, RefPosition};
 use crate::commands::git::{
     validate_message, validate_pathspec, validate_ref, validate_remote_name, validate_repo_path,
     validate_sha, GitCmd,
 };
+use crate::models::undo::{DiscardOperation, DiscardTarget};
 
 /// Reverses `entry`. On `Err` the repository is as it was before the call.
 pub fn undo_entry(repo_path: &str, entry: &JournalEntry) -> Result<(), String> {
@@ -43,6 +46,32 @@ pub fn redo_entry(repo_path: &str, entry: &JournalEntry) -> Result<(), String> {
         OperationKind::StashDrop => drop_stash(repo_path, stash_commit(entry)?),
         OperationKind::StashPop => pop_stash(repo_path, stash_commit(entry)?),
         kind => Err(unsupported(kind)),
+    }
+}
+
+/// Undoes `entry` and updates what it records about saved discards: an undone
+/// discard or hard reset consumes its saved discard.
+pub fn undo_step(repo_path: &str, entry: &mut JournalEntry) -> Result<(), String> {
+    validate_repo_path(repo_path)?;
+    if is_discard(entry.kind) {
+        return undo_discard(repo_path, entry);
+    }
+    undo_entry(repo_path, entry)?;
+    if let Some(id) = entry.saved_discard_id.take() {
+        // The files are back; a folder left behind only lingers until it expires.
+        let _ = discards::delete(Path::new(repo_path), &id);
+    }
+    Ok(())
+}
+
+/// Redoes `entry`; a discard or a hard reset keeps a new saved discard first and
+/// links it to the entry.
+pub fn redo_step(repo_path: &str, entry: &mut JournalEntry) -> Result<(), String> {
+    validate_repo_path(repo_path)?;
+    match entry.kind {
+        kind if is_discard(kind) => redo_discard(repo_path, entry),
+        OperationKind::ResetHard => redo_hard_reset(repo_path, entry),
+        _ => redo_entry(repo_path, entry),
     }
 }
 
@@ -114,6 +143,10 @@ fn reset_mode(kind: OperationKind) -> &'static str {
 /// Moves the checked-out branch from one recorded side to the other; redo
 /// points it at the existing commits, so nothing is re-committed and no hook runs.
 fn reset_head(repo: &str, entry: &JournalEntry, forward: bool) -> Result<(), String> {
+    move_head(repo, entry, forward, reset_mode(entry.kind))
+}
+
+fn move_head(repo: &str, entry: &JournalEntry, forward: bool, mode: &str) -> Result<(), String> {
     let position = one_ref(entry)?;
     let (from, to) = match (&position.before, &position.after) {
         (Some(before), Some(after)) if forward => (before, after),
@@ -136,7 +169,7 @@ fn reset_head(repo: &str, entry: &JournalEntry, forward: bool) -> Result<(), Str
         return Err(format!("{branch} is no longer where the operation left it"));
     }
     GitCmd::in_repo(repo)
-        .args(["reset", reset_mode(entry.kind), to.as_str()])
+        .args(["reset", mode, to.as_str()])
         .run()
         .map(drop)
 }
@@ -159,6 +192,160 @@ fn undo_hard_reset(repo: &str, entry: &JournalEntry) -> Result<(), String> {
             Ok(()) => e,
             Err(rollback) => format!("{e}; moving the branch back failed: {rollback}"),
         })
+}
+
+/// A real hard reset, so the tree ends as after the original one; the tracked
+/// changes it overwrites are kept first, as the original reset kept them.
+fn redo_hard_reset(repo: &str, entry: &mut JournalEntry) -> Result<(), String> {
+    let worktree = Path::new(repo);
+    let dirty = GitCmd::in_repo(repo)
+        .args(["diff", "--name-only", "-z", "HEAD", "--"])
+        .run()?;
+    let kept = if dirty.is_empty() {
+        None
+    } else {
+        Some(keep(
+            worktree,
+            DiscardOperation::HardReset,
+            &DiscardTarget::TrackedChanges,
+        )?)
+    };
+    if let Err(e) = move_head(repo, entry, true, "--hard") {
+        if let Some(id) = &kept {
+            let _ = discards::delete(worktree, id);
+        }
+        return Err(e);
+    }
+    if let Some(id) = &kept {
+        // A missing stamp only makes a later undo refuse, never overwrite.
+        let _ = discards::record_post_fingerprints(worktree, id);
+    }
+    entry.saved_discard_id = kept;
+    Ok(())
+}
+
+// --- discards -------------------------------------------------------------
+
+pub(crate) fn is_discard(kind: OperationKind) -> bool {
+    use OperationKind::*;
+    matches!(kind, DiscardFile | DiscardHunk | DiscardLines | DiscardAll)
+}
+
+fn discard_operation(kind: OperationKind) -> Result<DiscardOperation, String> {
+    match kind {
+        OperationKind::DiscardFile => Ok(DiscardOperation::DiscardFile),
+        OperationKind::DiscardHunk => Ok(DiscardOperation::DiscardHunk),
+        OperationKind::DiscardLines => Ok(DiscardOperation::DiscardLines),
+        OperationKind::DiscardAll => Ok(DiscardOperation::DiscardAll),
+        kind => Err(unsupported(kind)),
+    }
+}
+
+/// Writes a saved discard, all or nothing: a file that could not be kept refuses
+/// the whole step, as a redo has no confirm prompt to warn about it.
+fn keep(
+    worktree: &Path,
+    operation: DiscardOperation,
+    target: &DiscardTarget,
+) -> Result<String, String> {
+    if let Some(lost) = discards::preview(worktree, target)?.not_recoverable.first() {
+        return Err(format!("{} cannot be kept: {:?}", lost.path, lost.reason));
+    }
+    discards::write_saved_discard(worktree, operation, target, chrono::Utc::now())
+}
+
+fn check_relative(path: &str) -> Result<(), String> {
+    validate_pathspec(path)?;
+    if Path::new(path).has_root() || Path::new(path).is_absolute() {
+        return Err(format!("file path must be relative: {path}"));
+    }
+    Ok(())
+}
+
+fn fingerprints(repo: &str, paths: &[String]) -> Vec<FileFingerprint> {
+    paths
+        .iter()
+        .map(|p| FileFingerprint {
+            path: p.clone(),
+            oid: Oid::hash_file(ObjectType::Blob, Path::new(repo).join(p))
+                .ok()
+                .map(|o| o.to_string()),
+        })
+        .collect()
+}
+
+fn touched_paths(entry: &JournalEntry) -> Result<Vec<String>, String> {
+    let paths: Vec<String> = entry.touched_files.iter().map(|f| f.path.clone()).collect();
+    paths.iter().try_for_each(|p| check_relative(p))?;
+    Ok(paths)
+}
+
+/// Writes the saved discard back and consumes it. What the discard left is read
+/// first into `restore_files`, so a redo can leave exactly that again (a hunk or
+/// lines discard cannot be redone from the file list alone); `touched_files` then
+/// holds what the undo left, which a redo checks against.
+fn undo_discard(repo: &str, entry: &mut JournalEntry) -> Result<(), String> {
+    let id = entry
+        .saved_discard_id
+        .clone()
+        .ok_or("the discard kept no copy to write back")?;
+    let paths = touched_paths(entry)?;
+    let left: Vec<FileContent> = paths
+        .iter()
+        .map(|p| FileContent {
+            path: p.clone(),
+            content: std::fs::read(Path::new(repo).join(p)).ok(),
+        })
+        .collect();
+    let worktree = Path::new(repo);
+    if let RestoreOutcome::Changed(changed) = discards::restore(worktree, &id)? {
+        return Err(format!("changed since the discard: {}", changed.join(", ")));
+    }
+    // The files are back; a folder left behind only lingers until it expires.
+    let _ = discards::delete(worktree, &id);
+    entry.saved_discard_id = None;
+    entry.restore_files = left;
+    entry.touched_files = fingerprints(repo, &paths);
+    Ok(())
+}
+
+/// Keeps the current content as a new saved discard, then leaves every file as
+/// the original discard did; a failed write puts the files back from that copy.
+fn redo_discard(repo: &str, entry: &mut JournalEntry) -> Result<(), String> {
+    if entry.restore_files.is_empty() {
+        return Err("the entry records no content to discard again".into());
+    }
+    let paths = touched_paths(entry)?;
+    entry
+        .restore_files
+        .iter()
+        .try_for_each(|f| check_relative(&f.path))?;
+    let worktree = Path::new(repo);
+    let id = keep(
+        worktree,
+        discard_operation(entry.kind)?,
+        &DiscardTarget::Files {
+            files: paths.clone(),
+        },
+    )?;
+    if let Err(e) = entry
+        .restore_files
+        .iter()
+        .try_for_each(|f| write_file(repo, f))
+    {
+        let rollback = discards::write_back(worktree, &id);
+        let _ = discards::delete(worktree, &id);
+        return match rollback {
+            Ok(_) => Err(e),
+            Err(rollback) => Err(format!("{e}; rolling back failed: {rollback}")),
+        };
+    }
+    // A missing stamp only makes a later undo refuse, never overwrite.
+    let _ = discards::record_post_fingerprints(worktree, &id);
+    entry.saved_discard_id = Some(id);
+    entry.restore_files.clear();
+    entry.touched_files = fingerprints(repo, &paths);
+    Ok(())
 }
 
 // --- refs -----------------------------------------------------------------
@@ -372,10 +559,7 @@ fn pop_stash(repo: &str, commit: &str) -> Result<(), String> {
 fn unpop_stash(repo: &str, entry: &JournalEntry) -> Result<(), String> {
     let commit = stash_commit(entry)?;
     for file in &entry.restore_files {
-        validate_pathspec(&file.path)?;
-        if Path::new(&file.path).has_root() || Path::new(&file.path).is_absolute() {
-            return Err(format!("file path must be relative: {}", file.path));
-        }
+        check_relative(&file.path)?;
     }
     let post_pop: Vec<FileContent> = entry
         .restore_files

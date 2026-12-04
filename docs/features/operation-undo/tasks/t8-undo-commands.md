@@ -7,7 +7,7 @@ acs: ["AC-05", "AC-05b", "AC-06", "AC-11", "AC-13", "AC-17"]
 files_hint: ["src-tauri/src/commands/undo.rs", "src-tauri/src/commands/mod.rs", "src-tauri/src/lib.rs", "src-tauri/src/undo/mod.rs"]
 owner: "Jhoan Moreno"
 estimate: "M"
-status: "todo"
+status: "done"
 ---
 
 # T8 — Expose undo, redo, summary and saved discard commands with the stack event

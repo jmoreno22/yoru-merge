@@ -13,7 +13,7 @@
 | [T5](./t5-repo-observation.md) | Observe the repository state the safety chain needs | infra | Jhoan Moreno | M | T1 | done |
 | [T6](./t6-history-executors.md) | Undo and redo history operations by restoring ref positions | app | Jhoan Moreno | L | T1, T4 | done |
 | [T7](./t7-ref-executors.md) | Undo and redo branch, tag and stash operations | app | Jhoan Moreno | M | T1 | done |
-| [T8](./t8-undo-commands.md) | Expose undo, redo, summary and saved discard commands with the stack event | ports | Jhoan Moreno | M | T2, T4, T5, T6, T7 | todo |
+| [T8](./t8-undo-commands.md) | Expose undo, redo, summary and saved discard commands with the stack event | ports | Jhoan Moreno | M | T2, T4, T5, T6, T7 | done |
 | [T9](./t9-record-history-ops.md) | Record commit, amend, reset, rebase, merge, cherry-pick and revert | ports | Jhoan Moreno | L | T8, T3 | todo |
 | [T10](./t10-record-ref-ops.md) | Record branch, tag and stash operations | ports | Jhoan Moreno | M | T8 | todo |
 | [T11](./t11-discard-commands.md) | Keep a saved discard before every discard and forced checkout, and expire on open | ports | Jhoan Moreno | M | T8, T3 | todo |

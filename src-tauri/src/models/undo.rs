@@ -63,6 +63,16 @@ pub struct UndoSummary {
     pub redo_kind: Option<OperationKind>,
 }
 
+/// Payload of `undo-stack-changed`: the summary of one working tree's stack.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndoStackChanged {
+    pub path: String,
+    pub undo_label: Option<String>,
+    pub redo_label: Option<String>,
+    pub undo_kind: Option<OperationKind>,
+    pub redo_kind: Option<OperationKind>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DiscardTarget {
