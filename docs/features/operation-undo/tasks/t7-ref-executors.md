@@ -7,7 +7,7 @@ acs: ["AC-03", "AC-04", "AC-17"]
 files_hint: ["src-tauri/src/undo/apply.rs"]
 owner: "Jhoan Moreno"
 estimate: "M"
-status: "todo"
+status: "done"
 ---
 
 # T7 — Undo and redo branch, tag and stash operations

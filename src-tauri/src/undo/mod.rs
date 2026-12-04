@@ -1,3 +1,4 @@
+pub mod apply;
 pub mod checks;
 pub mod discards;
 pub mod entry;

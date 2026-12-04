@@ -13,6 +13,27 @@ pub struct FileFingerprint {
     pub oid: Option<String>,
 }
 
+/// Upstream configuration of a local branch (`branch.<name>.remote` / `.merge`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchUpstream {
+    pub remote: String,
+    pub merge: String,
+}
+
+/// A stash entry identified by its commit; its `stash@{n}` position shifts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StashRecord {
+    pub commit: String,
+    pub message: String,
+}
+
+/// A working-tree file's content as recorded; `None` = the file did not exist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileContent {
+    pub path: String,
+    pub content: Option<Vec<u8>>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OperationKind {
     Commit,
@@ -47,6 +68,14 @@ pub struct JournalEntry {
     pub pending: bool,
     /// The branch the operation left checked out; `None` when it does not move HEAD.
     pub head_branch: Option<String>,
+    /// Upstream a deleted branch had, so undo can give it back.
+    pub upstream: Option<BranchUpstream>,
+    /// Object id of a deleted annotated tag; `refs` only hold the peeled commit.
+    pub tag_object: Option<String>,
+    /// The stash a drop or pop acted on.
+    pub stash: Option<StashRecord>,
+    /// Pre-pop content of every file a pop touched, in the order to restore them.
+    pub restore_files: Vec<FileContent>,
 }
 
 impl JournalEntry {
@@ -60,11 +89,41 @@ impl JournalEntry {
             saved_discard_id: None,
             pending: false,
             head_branch: None,
+            upstream: None,
+            tag_object: None,
+            stash: None,
+            restore_files: Vec::new(),
         }
     }
 
     pub fn with_head_branch(mut self, branch: &str) -> Self {
         self.head_branch = Some(branch.to_owned());
+        self
+    }
+
+    pub fn with_upstream(mut self, remote: &str, merge: &str) -> Self {
+        self.upstream = Some(BranchUpstream {
+            remote: remote.to_owned(),
+            merge: merge.to_owned(),
+        });
+        self
+    }
+
+    pub fn with_tag_object(mut self, oid: &str) -> Self {
+        self.tag_object = Some(oid.to_owned());
+        self
+    }
+
+    pub fn with_stash(mut self, commit: &str, message: &str) -> Self {
+        self.stash = Some(StashRecord {
+            commit: commit.to_owned(),
+            message: message.to_owned(),
+        });
+        self
+    }
+
+    pub fn with_restore_files(mut self, files: Vec<FileContent>) -> Self {
+        self.restore_files = files;
         self
     }
 
