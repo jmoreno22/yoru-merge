@@ -1,8 +1,11 @@
 //! Staging, committing, discarding and per-file work-tree flags.
 
+use super::advanced::BranchTip;
 use super::git::{blocking, validate_message, validate_pathspec, validate_repo_path, GitCmd};
+use crate::undo::{OperationKind, StackEvents, UndoJournals};
 use std::collections::HashSet;
 use std::path::Path;
+use tauri::{AppHandle, Manager};
 
 /// Windows caps a command line at ~32 000 characters, so long file lists are
 /// either fed through stdin or split into batches well under that.
@@ -141,6 +144,40 @@ fn create_commit_inner(
         .args(["rev-parse", "HEAD"])
         .run()
         .map(|sha| sha.trim().to_string())
+}
+
+pub(crate) fn create_commit_recorded(
+    journals: &UndoJournals,
+    events: &impl StackEvents,
+    path: &str,
+    message: &str,
+    amend: bool,
+    signoff: bool,
+    no_verify: bool,
+) -> Result<String, String> {
+    let tip = BranchTip::checked_out(path);
+    let sha = create_commit_inner(path, message, amend, signoff, no_verify)?;
+    if let Some(tip) = tip {
+        // Read back from the commit: an amend without a message keeps HEAD's.
+        let summary = GitCmd::in_repo(path)
+            .args(["show", "-s", "--format=%s", &sha])
+            .run()
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+        let (kind, verb) = if amend {
+            (OperationKind::Amend, "Amend")
+        } else {
+            (OperationKind::Commit, "Commit")
+        };
+        tip.record(
+            journals,
+            events,
+            path,
+            kind,
+            &format!("{verb} \"{summary}\""),
+        );
+    }
+    Ok(sha)
 }
 
 /// Every path git currently reports as dirty (tracked changes and untracked).
@@ -296,13 +333,25 @@ pub async fn unstage_files(path: String, files: Vec<String>) -> Result<(), Strin
 /// where it keeps HEAD's current message.
 #[tauri::command]
 pub async fn create_commit(
+    app: AppHandle,
     path: String,
     message: String,
     amend: bool,
     signoff: bool,
     no_verify: bool,
 ) -> Result<String, String> {
-    blocking(move || create_commit_inner(&path, &message, amend, signoff, no_verify)).await
+    blocking(move || {
+        create_commit_recorded(
+            &app.state::<UndoJournals>(),
+            &app,
+            &path,
+            &message,
+            amend,
+            signoff,
+            no_verify,
+        )
+    })
+    .await
 }
 
 /// HEAD's full commit message, for prefilling the composer on amend.
@@ -563,5 +612,149 @@ mod tests {
 
         set_assume_unchanged_inner(&path, "a.txt", false).unwrap();
         assert!(git_ok(&path, &["status", "--porcelain"]).contains("a.txt"));
+    }
+
+    // ── Recording into the undo journal (T9) ──────────────────────────────────
+
+    use crate::commands::git::git_path;
+    use crate::models::undo::UndoOutcome;
+    use crate::undo::{JournalEntry, OperationKind, RecordedEvents, RefPosition};
+
+    fn main_moved(before: &str, after: &str) -> Vec<RefPosition> {
+        vec![RefPosition {
+            name: "refs/heads/main".into(),
+            before: Some(before.into()),
+            after: Some(after.into()),
+        }]
+    }
+
+    fn stack(journals: &UndoJournals, path: &str) -> Vec<String> {
+        journals.with(Path::new(path), |j| j.labels())
+    }
+
+    fn only_entry(journals: &UndoJournals, path: &str) -> JournalEntry {
+        journals.with(Path::new(path), |j| {
+            assert_eq!(
+                j.len(),
+                1,
+                "expected exactly one entry, got {:?}",
+                j.labels()
+            );
+            j.undo_top_mut().cloned().expect("an undoable entry")
+        })
+    }
+
+    fn assert_one_event_for(events: &RecordedEvents, path: &str, entry: &JournalEntry) {
+        let all = events.all();
+        assert_eq!(all.len(), 1, "expected one undo-stack-changed, got {all:?}");
+        assert_eq!(all[0].path, path);
+        assert_eq!(all[0].undo_label.as_deref(), Some(entry.label.as_str()));
+        assert_eq!(all[0].undo_kind, Some(entry.kind));
+        assert_eq!(all[0].redo_label, None);
+    }
+
+    #[test]
+    fn a_commit_is_recorded_as_one_entry_named_by_its_summary() {
+        let (_dir, path) = init_repo();
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+        let before = git_ok(&path, &["rev-parse", "HEAD"]);
+        write_file(&path, "a.txt", "v2\n");
+        stage_files_inner(&path, &["a.txt".to_string()]).unwrap();
+
+        let sha = create_commit_recorded(
+            &journals,
+            &events,
+            &path,
+            "Fix the parser\n\nLonger body.",
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+
+        let entry = only_entry(&journals, &path);
+        assert_eq!(entry.kind, OperationKind::Commit);
+        assert_eq!(entry.label, "Commit \"Fix the parser\"");
+        assert_eq!(entry.refs, main_moved(&before, &sha));
+        assert_eq!(entry.head_branch.as_deref(), Some("main"));
+        assert!(!entry.pending);
+        assert_eq!(entry.saved_discard_id, None);
+        assert_one_event_for(&events, &path, &entry);
+    }
+
+    #[test]
+    fn an_amend_is_recorded_with_the_branch_before_and_after_it() {
+        let (_dir, path) = init_repo();
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+        let before = git_ok(&path, &["rev-parse", "HEAD"]);
+        write_file(&path, "b.txt", "extra\n");
+        stage_files_inner(&path, &["b.txt".to_string()]).unwrap();
+
+        let sha = create_commit_recorded(&journals, &events, &path, "init v2", true, false, false)
+            .unwrap();
+
+        let entry = only_entry(&journals, &path);
+        assert_eq!(entry.kind, OperationKind::Amend);
+        assert_eq!(entry.label, "Amend \"init v2\"");
+        assert_eq!(entry.refs, main_moved(&before, &sha));
+        assert_eq!(entry.head_branch.as_deref(), Some("main"));
+        assert_one_event_for(&events, &path, &entry);
+    }
+
+    #[test]
+    fn a_failed_commit_records_nothing() {
+        let (_dir, path) = init_repo();
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        assert!(
+            create_commit_recorded(&journals, &events, &path, "", false, false, false).is_err()
+        );
+        // Nothing staged: git itself refuses.
+        assert!(
+            create_commit_recorded(&journals, &events, &path, "empty", false, false, false)
+                .is_err()
+        );
+
+        assert!(stack(&journals, &path).is_empty());
+        assert!(events.all().is_empty());
+    }
+
+    #[test]
+    fn a_recorded_commit_is_undone_end_to_end() {
+        let (_dir, raw) = init_repo();
+        let path = git_path(Path::new(&raw));
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+        let before = git_ok(&path, &["rev-parse", "HEAD"]);
+        write_file(&path, "a.txt", "v2\n");
+        stage_files_inner(&path, &["a.txt".to_string()]).unwrap();
+        create_commit_recorded(
+            &journals,
+            &events,
+            &path,
+            "Fix the parser",
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+
+        let outcome = crate::commands::undo::undo_inner(&journals, &events, &path);
+
+        assert_eq!(
+            outcome,
+            UndoOutcome::Done {
+                label: "Commit \"Fix the parser\"".into()
+            }
+        );
+        assert_eq!(git_ok(&path, &["rev-parse", "HEAD"]), before);
+        assert_eq!(git_ok(&path, &["diff", "--cached", "--name-only"]), "a.txt");
+        assert_eq!(
+            journals.with(Path::new(&path), |j| j.redo_label().map(str::to_owned)),
+            Some("Commit \"Fix the parser\"".into())
+        );
     }
 }

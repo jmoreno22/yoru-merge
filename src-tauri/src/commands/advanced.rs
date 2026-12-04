@@ -2,16 +2,22 @@
 
 use super::commits::{parse_log_output, LOG_FORMAT};
 use super::git::{
-    blocking, git_path, validate_message, validate_pathspec, validate_repo_path, validate_revision,
-    validate_sha, GitCmd,
+    blocking, git_path, validate_message, validate_pathspec, validate_ref, validate_repo_path,
+    validate_revision, validate_sha, GitCmd,
 };
 use super::merge::conflicted_files;
+use crate::models::undo::{DiscardOperation, DiscardTarget};
 use crate::models::{
     BlameCommit, BlameResult, BlameRow, CommitInfo, PatchApplyResult, RebaseResult,
     RebaseTodoEntry, ResetResult,
 };
+use crate::undo::{
+    self, discards, observe, JournalEntry, OperationKind, RefPosition, StackEvents, UndoJournals,
+};
+use git2::Repository;
 use std::collections::HashMap;
 use std::path::Path;
+use tauri::{AppHandle, Manager};
 use tempfile::TempDir;
 
 /// Actions the interactive-rebase editor accepts. Anything else is rejected
@@ -67,6 +73,120 @@ fn patch_outcome(path: &str, output: &std::process::Output) -> Result<PatchApply
     })
 }
 
+// ── Undo journal recording ────────────────────────────────────────────────────
+
+/// First 7 characters of a sha, as the undo labels show it.
+pub(crate) fn short_sha(sha: &str) -> &str {
+    sha.get(..7).unwrap_or(sha)
+}
+
+/// Where a local branch pointed before an operation, so the operation can be
+/// recorded against it afterwards. Built only after the arguments are validated.
+pub(crate) struct BranchTip {
+    pub(crate) branch: String,
+    before: String,
+}
+
+impl BranchTip {
+    /// The checked-out branch; `None` when HEAD is detached or unborn.
+    pub(crate) fn checked_out(path: &str) -> Option<Self> {
+        validate_repo_path(path).ok()?;
+        let repo = Repository::open(path).ok()?;
+        let branch = observe::checked_out_branch(&repo)?;
+        Self::read(&repo, branch)
+    }
+
+    /// The local branch `branch`; `None` when there is none by that name.
+    pub(crate) fn of(path: &str, branch: &str) -> Option<Self> {
+        validate_repo_path(path).ok()?;
+        validate_ref(branch).ok()?;
+        let repo = Repository::open(path).ok()?;
+        Self::read(&repo, branch.to_owned())
+    }
+
+    fn read(repo: &Repository, branch: String) -> Option<Self> {
+        let before = observe::ref_position(repo, &format!("refs/heads/{branch}"))?;
+        Some(Self { branch, before })
+    }
+
+    fn refname(&self) -> String {
+        format!("refs/heads/{}", self.branch)
+    }
+
+    fn after(&self, path: &str) -> Option<String> {
+        observe::ref_position(&Repository::open(path).ok()?, &self.refname())
+    }
+
+    /// The completed operation, whether or not it moved the branch.
+    pub(crate) fn entry(
+        &self,
+        path: &str,
+        kind: OperationKind,
+        label: &str,
+    ) -> Option<JournalEntry> {
+        let after = self.after(path)?;
+        let refs = vec![RefPosition {
+            name: self.refname(),
+            before: Some(self.before.clone()),
+            after: Some(after),
+        }];
+        Some(JournalEntry::new(kind, label, refs).with_head_branch(&self.branch))
+    }
+
+    /// Records a completed operation; one that left the branch where it was
+    /// has nothing to undo and is not recorded.
+    pub(crate) fn record(
+        &self,
+        journals: &UndoJournals,
+        events: &impl StackEvents,
+        path: &str,
+        kind: OperationKind,
+        label: &str,
+    ) {
+        let Some(entry) = self.entry(path, kind, label) else {
+            return;
+        };
+        if entry.refs[0].after.as_deref() != Some(self.before.as_str()) {
+            undo::record(journals, path, entry, events);
+        }
+    }
+
+    /// Keeps a pending entry for an operation stopped on conflicts or paused;
+    /// the sequencer commands finalise or drop it, so nobody is told yet.
+    pub(crate) fn record_stopped(
+        &self,
+        journals: &UndoJournals,
+        path: &str,
+        kind: OperationKind,
+        label: &str,
+    ) {
+        let refs = vec![RefPosition {
+            name: self.refname(),
+            before: Some(self.before.clone()),
+            after: None,
+        }];
+        let entry = JournalEntry::stopped(kind, label, refs).with_head_branch(&self.branch);
+        journals.with(Path::new(path), |j| j.push(entry));
+    }
+}
+
+fn record_patch(
+    journals: &UndoJournals,
+    events: &impl StackEvents,
+    path: &str,
+    tip: Option<BranchTip>,
+    result: &PatchApplyResult,
+    kind: OperationKind,
+    label: &str,
+) {
+    let Some(tip) = tip else { return };
+    match result {
+        PatchApplyResult::Applied => tip.record(journals, events, path, kind, label),
+        PatchApplyResult::Conflicts { .. } => tip.record_stopped(journals, path, kind, label),
+        PatchApplyResult::Error { .. } => {}
+    }
+}
+
 // ── cherry-pick / revert ──────────────────────────────────────────────────────
 
 fn cherry_pick_inner(path: &str, sha: &str) -> Result<PatchApplyResult, String> {
@@ -98,16 +218,66 @@ fn revert_commit_inner(path: &str, sha: &str) -> Result<PatchApplyResult, String
     patch_outcome(path, &output)
 }
 
+pub(crate) fn cherry_pick_recorded(
+    journals: &UndoJournals,
+    events: &impl StackEvents,
+    path: &str,
+    sha: &str,
+) -> Result<PatchApplyResult, String> {
+    let tip = BranchTip::checked_out(path);
+    let result = cherry_pick_inner(path, sha)?;
+    let label = format!("Cherry-pick {}", short_sha(sha));
+    record_patch(
+        journals,
+        events,
+        path,
+        tip,
+        &result,
+        OperationKind::CherryPick,
+        &label,
+    );
+    Ok(result)
+}
+
+pub(crate) fn revert_commit_recorded(
+    journals: &UndoJournals,
+    events: &impl StackEvents,
+    path: &str,
+    sha: &str,
+) -> Result<PatchApplyResult, String> {
+    let tip = BranchTip::checked_out(path);
+    let result = revert_commit_inner(path, sha)?;
+    let label = format!("Revert {}", short_sha(sha));
+    record_patch(
+        journals,
+        events,
+        path,
+        tip,
+        &result,
+        OperationKind::Revert,
+        &label,
+    );
+    Ok(result)
+}
+
 /// Apply `sha` on top of the current branch.
 #[tauri::command]
-pub async fn cherry_pick(path: String, sha: String) -> Result<PatchApplyResult, String> {
-    blocking(move || cherry_pick_inner(&path, &sha)).await
+pub async fn cherry_pick(
+    app: AppHandle,
+    path: String,
+    sha: String,
+) -> Result<PatchApplyResult, String> {
+    blocking(move || cherry_pick_recorded(&app.state::<UndoJournals>(), &app, &path, &sha)).await
 }
 
 /// Create a commit that undoes `sha`.
 #[tauri::command]
-pub async fn revert_commit(path: String, sha: String) -> Result<PatchApplyResult, String> {
-    blocking(move || revert_commit_inner(&path, &sha)).await
+pub async fn revert_commit(
+    app: AppHandle,
+    path: String,
+    sha: String,
+) -> Result<PatchApplyResult, String> {
+    blocking(move || revert_commit_recorded(&app.state::<UndoJournals>(), &app, &path, &sha)).await
 }
 
 // ── rebase / reset ────────────────────────────────────────────────────────────
@@ -160,16 +330,17 @@ fn rebase_branch_inner(path: &str, branch: &str, onto: &str) -> RebaseResult {
     RebaseResult::Rebased
 }
 
+fn validate_reset(path: &str, sha: &str, mode: &str) -> Result<(), String> {
+    validate_repo_path(path)?;
+    validate_sha(sha)?;
+    match mode {
+        "soft" | "mixed" | "hard" => Ok(()),
+        _ => Err("mode must be \"soft\", \"mixed\" or \"hard\"".to_string()),
+    }
+}
+
 fn reset_to_commit_inner(path: &str, sha: &str, mode: &str) -> ResetResult {
-    let prepared = (|| {
-        validate_repo_path(path)?;
-        validate_sha(sha)?;
-        match mode {
-            "soft" | "mixed" | "hard" => Ok(()),
-            _ => Err("mode must be \"soft\", \"mixed\" or \"hard\"".to_string()),
-        }
-    })();
-    if let Err(message) = prepared {
+    if let Err(message) = validate_reset(path, sha, mode) {
         return ResetResult::Error { message };
     }
 
@@ -184,20 +355,144 @@ fn reset_to_commit_inner(path: &str, sha: &str, mode: &str) -> ResetResult {
     }
 }
 
+pub(crate) fn rebase_branch_recorded(
+    journals: &UndoJournals,
+    events: &impl StackEvents,
+    path: &str,
+    branch: &str,
+    onto: &str,
+) -> RebaseResult {
+    let tip = BranchTip::of(path, branch);
+    let result = rebase_branch_inner(path, branch, onto);
+    if let Some(tip) = tip {
+        let label = format!("Rebase {}", tip.branch);
+        match result {
+            RebaseResult::Rebased => {
+                tip.record(journals, events, path, OperationKind::Rebase, &label)
+            }
+            RebaseResult::Conflicts { .. } | RebaseResult::Paused { .. } => {
+                tip.record_stopped(journals, path, OperationKind::Rebase, &label)
+            }
+            _ => {}
+        }
+    }
+    result
+}
+
+pub(crate) fn reset_to_commit_recorded(
+    journals: &UndoJournals,
+    events: &impl StackEvents,
+    path: &str,
+    sha: &str,
+    mode: &str,
+) -> ResetResult {
+    if let Err(message) = validate_reset(path, sha, mode) {
+        return ResetResult::Error { message };
+    }
+    let tip = BranchTip::checked_out(path);
+    let kept = if mode == "hard" {
+        match keep_tracked_changes(path) {
+            Ok(kept) => kept,
+            Err(message) => return ResetResult::Error { message },
+        }
+    } else {
+        None
+    };
+
+    let result = reset_to_commit_inner(path, sha, mode);
+    let worktree = Path::new(path);
+    if !matches!(result, ResetResult::Reset { .. }) {
+        if let Some(id) = &kept {
+            let _ = discards::delete(worktree, id);
+        }
+        return result;
+    }
+    if let Some(id) = &kept {
+        // A missing stamp only makes a later undo refuse, never overwrite.
+        let _ = discards::record_post_fingerprints(worktree, id);
+    }
+
+    let Some(tip) = tip else { return result };
+    let kind = match mode {
+        "soft" => OperationKind::ResetSoft,
+        "mixed" => OperationKind::ResetMixed,
+        _ => OperationKind::ResetHard,
+    };
+    let label = format!("Reset {} to {}", tip.branch, short_sha(sha));
+    match kept {
+        // The discarded changes alone are worth an undo even when the branch stayed put.
+        Some(id) => {
+            if let Some(entry) = tip.entry(path, kind, &label) {
+                let entry = JournalEntry {
+                    saved_discard_id: Some(id),
+                    ..entry
+                };
+                undo::record(journals, path, entry, events);
+            }
+        }
+        None => tip.record(journals, events, path, kind, &label),
+    }
+    result
+}
+
+/// Keeps every tracked change a hard reset is about to overwrite; `None` when
+/// the tree is clean. On `Err` nothing was kept and the message names the file.
+fn keep_tracked_changes(path: &str) -> Result<Option<String>, String> {
+    let dirty = GitCmd::in_repo(path)
+        .args(["diff", "--name-only", "-z", "HEAD", "--"])
+        .run()?;
+    if dirty.is_empty() {
+        return Ok(None);
+    }
+    discards::write_saved_discard(
+        Path::new(path),
+        DiscardOperation::HardReset,
+        &DiscardTarget::TrackedChanges,
+        chrono::Utc::now(),
+    )
+    .map(Some)
+}
+
 /// Rebase `branch` onto `onto`.
 #[tauri::command]
-pub async fn rebase_branch(path: String, branch: String, onto: String) -> RebaseResult {
-    blocking(move || Ok(rebase_branch_inner(&path, &branch, &onto)))
-        .await
-        .unwrap_or_else(|message| RebaseResult::Error { message })
+pub async fn rebase_branch(
+    app: AppHandle,
+    path: String,
+    branch: String,
+    onto: String,
+) -> RebaseResult {
+    blocking(move || {
+        Ok(rebase_branch_recorded(
+            &app.state::<UndoJournals>(),
+            &app,
+            &path,
+            &branch,
+            &onto,
+        ))
+    })
+    .await
+    .unwrap_or_else(|message| RebaseResult::Error { message })
 }
 
 /// Move HEAD to `sha` with the given reset mode.
 #[tauri::command]
-pub async fn reset_to_commit(path: String, sha: String, mode: String) -> ResetResult {
-    blocking(move || Ok(reset_to_commit_inner(&path, &sha, &mode)))
-        .await
-        .unwrap_or_else(|message| ResetResult::Error { message })
+pub async fn reset_to_commit(
+    app: AppHandle,
+    path: String,
+    sha: String,
+    mode: String,
+) -> ResetResult {
+    blocking(move || {
+        Ok(reset_to_commit_recorded(
+            &app.state::<UndoJournals>(),
+            &app,
+            &path,
+            &sha,
+            &mode,
+        ))
+    })
+    .await
+    .unwrap_or_else(|message| ResetResult::Error { message })
 }
 
 // ── Interactive rebase ────────────────────────────────────────────────────────
@@ -344,6 +639,29 @@ fn apply_rebase_inner(
     Ok(RebaseResult::Rebased)
 }
 
+pub(crate) fn apply_rebase_recorded(
+    journals: &UndoJournals,
+    events: &impl StackEvents,
+    path: &str,
+    base: &str,
+    entries: &[RebaseTodoEntry],
+) -> Result<RebaseResult, String> {
+    let tip = BranchTip::checked_out(path);
+    let result = apply_rebase_inner(path, base, entries)?;
+    if let Some(tip) = tip {
+        let kind = OperationKind::InteractiveRebase;
+        let label = format!("Interactive rebase {}", tip.branch);
+        match result {
+            RebaseResult::Rebased => tip.record(journals, events, path, kind, &label),
+            RebaseResult::Conflicts { .. } | RebaseResult::Paused { .. } => {
+                tip.record_stopped(journals, path, kind, &label)
+            }
+            _ => {}
+        }
+    }
+    Ok(result)
+}
+
 /// Commits between `base` and `HEAD`, oldest first, all set to `pick`.
 #[tauri::command]
 pub async fn get_rebase_todo(path: String, base: String) -> Result<Vec<RebaseTodoEntry>, String> {
@@ -353,11 +671,15 @@ pub async fn get_rebase_todo(path: String, base: String) -> Result<Vec<RebaseTod
 /// Run an interactive rebase from `base` with the supplied todo.
 #[tauri::command]
 pub async fn apply_rebase(
+    app: AppHandle,
     path: String,
     base: String,
     entries: Vec<RebaseTodoEntry>,
 ) -> Result<RebaseResult, String> {
-    blocking(move || apply_rebase_inner(&path, &base, &entries)).await
+    blocking(move || {
+        apply_rebase_recorded(&app.state::<UndoJournals>(), &app, &path, &base, &entries)
+    })
+    .await
 }
 
 // ── blame ─────────────────────────────────────────────────────────────────────
@@ -910,5 +1232,538 @@ mod tests {
         let (_dir, path) = init_repo();
         assert!(file_history_inner(&path, "../escape", 10).is_err());
         assert!(blame_file_inner(&path, "../escape", None).is_err());
+    }
+
+    // ── Recording into the undo journal (T9) ──────────────────────────────────
+
+    use crate::commands::history::testutil::conflict_repo;
+    use crate::undo::{JournalEntry, OperationKind, RecordedEvents, RefPosition};
+
+    const DIRTY: &[u8] = b"dirty\r\nno trailing newline";
+
+    fn branch_moved(branch: &str, before: &str, after: &str) -> Vec<RefPosition> {
+        vec![RefPosition {
+            name: format!("refs/heads/{branch}"),
+            before: Some(before.into()),
+            after: Some(after.into()),
+        }]
+    }
+
+    fn tip(path: &str, branch: &str) -> String {
+        git_ok(path, &["rev-parse", branch])
+    }
+
+    fn short(sha: &str) -> &str {
+        &sha[..7]
+    }
+
+    fn stack(journals: &UndoJournals, path: &str) -> Vec<String> {
+        journals.with(Path::new(path), |j| j.labels())
+    }
+
+    fn only_entry(journals: &UndoJournals, path: &str) -> JournalEntry {
+        journals.with(Path::new(path), |j| {
+            assert_eq!(
+                j.len(),
+                1,
+                "expected exactly one entry, got {:?}",
+                j.labels()
+            );
+            j.undo_top_mut()
+                .cloned()
+                .expect("an entry on the undo half")
+        })
+    }
+
+    fn assert_one_event_for(events: &RecordedEvents, path: &str, entry: &JournalEntry) {
+        let all = events.all();
+        assert_eq!(all.len(), 1, "expected one undo-stack-changed, got {all:?}");
+        assert_eq!(all[0].path, path);
+        assert_eq!(all[0].undo_label.as_deref(), Some(entry.label.as_str()));
+        assert_eq!(all[0].undo_kind, Some(entry.kind));
+    }
+
+    fn assert_nothing_recorded(journals: &UndoJournals, events: &RecordedEvents, path: &str) {
+        assert_eq!(stack(journals, path), Vec::<String>::new());
+        assert!(
+            events.all().is_empty(),
+            "no event expected: {:?}",
+            events.all()
+        );
+    }
+
+    /// A stopped operation is on the stack, not undoable yet, and nobody was told.
+    fn assert_pending(
+        journals: &UndoJournals,
+        events: &RecordedEvents,
+        path: &str,
+        kind: OperationKind,
+        label: &str,
+        branch: &str,
+        before: &str,
+    ) {
+        let entry = only_entry(journals, path);
+        assert!(
+            entry.pending,
+            "a stopped operation must be pending: {entry:?}"
+        );
+        assert_eq!(entry.kind, kind);
+        assert_eq!(entry.label, label);
+        assert_eq!(entry.refs.len(), 1, "{:?}", entry.refs);
+        assert_eq!(entry.refs[0].name, format!("refs/heads/{branch}"));
+        assert_eq!(entry.refs[0].before.as_deref(), Some(before));
+        assert!(
+            events.all().is_empty(),
+            "no event while stopped: {:?}",
+            events.all()
+        );
+    }
+
+    fn saved_discards(path: &str) -> Vec<String> {
+        let store = Path::new(path).join(".git/yoru-merge/discards");
+        std::fs::read_dir(store)
+            .map(|dir| {
+                dir.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Keeps `path` unreadable for as long as the returned guard lives.
+    #[cfg(windows)]
+    fn lock_against_reading(path: &Path) -> impl Sized {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .expect("lock file")
+    }
+
+    #[cfg(unix)]
+    fn lock_against_reading(path: &Path) -> impl Sized {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    }
+
+    /// `main` one commit past `init`; returns (`init` sha, `main` tip).
+    fn two_commits(path: &str) -> (String, String) {
+        let target = head(path);
+        commit_file(path, "b.txt", "second\n", "second");
+        (target, head(path))
+    }
+
+    // reset
+
+    #[test]
+    fn a_soft_or_mixed_reset_is_recorded_with_the_branch_before_and_after_it() {
+        for (mode, kind) in [
+            ("soft", OperationKind::ResetSoft),
+            ("mixed", OperationKind::ResetMixed),
+        ] {
+            let (_dir, path) = init_repo();
+            let (target, before) = two_commits(&path);
+            let journals = UndoJournals::default();
+            let events = RecordedEvents::default();
+
+            let result = reset_to_commit_recorded(&journals, &events, &path, &target, mode);
+
+            assert_eq!(result, ResetResult::Reset { mode: mode.into() });
+            let entry = only_entry(&journals, &path);
+            assert_eq!(entry.kind, kind, "mode {mode}");
+            assert_eq!(entry.label, format!("Reset main to {}", short(&target)));
+            assert_eq!(entry.refs, branch_moved("main", &before, &target));
+            assert_eq!(entry.head_branch.as_deref(), Some("main"));
+            assert_eq!(entry.saved_discard_id, None);
+            assert!(!entry.pending);
+            assert_one_event_for(&events, &path, &entry);
+        }
+    }
+
+    #[test]
+    fn a_hard_reset_on_a_clean_tree_keeps_no_saved_discard() {
+        let (_dir, path) = init_repo();
+        let (target, before) = two_commits(&path);
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        let result = reset_to_commit_recorded(&journals, &events, &path, &target, "hard");
+
+        assert_eq!(
+            result,
+            ResetResult::Reset {
+                mode: "hard".into()
+            }
+        );
+        let entry = only_entry(&journals, &path);
+        assert_eq!(entry.kind, OperationKind::ResetHard);
+        assert_eq!(entry.label, format!("Reset main to {}", short(&target)));
+        assert_eq!(entry.refs, branch_moved("main", &before, &target));
+        assert_eq!(entry.head_branch.as_deref(), Some("main"));
+        assert_eq!(entry.saved_discard_id, None);
+        assert_eq!(saved_discards(&path), Vec::<String>::new());
+        assert_one_event_for(&events, &path, &entry);
+    }
+
+    #[test]
+    fn a_hard_reset_over_changes_keeps_them_as_a_saved_discard_first() {
+        let (_dir, path) = init_repo();
+        let (target, before) = two_commits(&path);
+        std::fs::write(Path::new(&path).join("a.txt"), DIRTY).unwrap();
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        let result = reset_to_commit_recorded(&journals, &events, &path, &target, "hard");
+
+        assert_eq!(
+            result,
+            ResetResult::Reset {
+                mode: "hard".into()
+            }
+        );
+        assert_eq!(head(&path), target);
+        assert_eq!(
+            std::fs::read_to_string(Path::new(&path).join("a.txt")).unwrap(),
+            "v1\n"
+        );
+        let entry = only_entry(&journals, &path);
+        assert_eq!(entry.kind, OperationKind::ResetHard);
+        assert_eq!(entry.refs, branch_moved("main", &before, &target));
+        let id = entry.saved_discard_id.clone().expect("a saved discard id");
+        assert_eq!(saved_discards(&path), std::slice::from_ref(&id));
+        // The copy holds bytes the reset destroyed, so it was taken before git ran.
+        let copy = Path::new(&path)
+            .join(".git/yoru-merge/discards")
+            .join(&id)
+            .join("files/a.txt");
+        assert_eq!(std::fs::read(copy).unwrap(), DIRTY);
+        assert_one_event_for(&events, &path, &entry);
+    }
+
+    #[test]
+    fn a_hard_reset_whose_changes_cannot_be_kept_resets_nothing_and_names_the_file() {
+        let (_dir, path) = init_repo();
+        let (target, before) = two_commits(&path);
+        let file = Path::new(&path).join("a.txt");
+        std::fs::write(&file, DIRTY).unwrap();
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        let result = {
+            let _lock = lock_against_reading(&file);
+            reset_to_commit_recorded(&journals, &events, &path, &target, "hard")
+        };
+
+        match &result {
+            ResetResult::Error { message } => {
+                assert!(
+                    message.contains("a.txt"),
+                    "message must name the file: {message}"
+                )
+            }
+            other => panic!("expected ResetResult::Error, got {other:?}"),
+        }
+        assert_eq!(head(&path), before);
+        assert!(Path::new(&path).join("b.txt").exists());
+        assert_eq!(std::fs::read(&file).unwrap(), DIRTY);
+        assert_eq!(saved_discards(&path), Vec::<String>::new());
+        assert_nothing_recorded(&journals, &events, &path);
+    }
+
+    #[test]
+    fn a_failed_reset_records_nothing() {
+        let (_dir, path) = init_repo();
+        let (target, _) = two_commits(&path);
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        let bad_mode = reset_to_commit_recorded(&journals, &events, &path, &target, "keep");
+        let unknown = reset_to_commit_recorded(
+            &journals,
+            &events,
+            &path,
+            "0123456789abcdef0123456789abcdef01234567",
+            "soft",
+        );
+
+        assert!(
+            matches!(bad_mode, ResetResult::Error { .. }),
+            "{bad_mode:?}"
+        );
+        assert!(matches!(unknown, ResetResult::Error { .. }), "{unknown:?}");
+        assert_nothing_recorded(&journals, &events, &path);
+    }
+
+    // rebase
+
+    #[test]
+    fn a_rebase_is_recorded_against_the_rebased_branch() {
+        let (_dir, path) = init_repo();
+        git_ok(&path, &["checkout", "-b", "feature"]);
+        commit_file(&path, "c.txt", "feature\n", "feature work");
+        let before = tip(&path, "feature");
+        git_ok(&path, &["checkout", "main"]);
+        commit_file(&path, "b.txt", "main\n", "main work");
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        let result = rebase_branch_recorded(&journals, &events, &path, "feature", "main");
+
+        assert_eq!(result, RebaseResult::Rebased);
+        let after = tip(&path, "feature");
+        assert_ne!(after, before);
+        let entry = only_entry(&journals, &path);
+        assert_eq!(entry.kind, OperationKind::Rebase);
+        assert_eq!(entry.label, "Rebase feature");
+        assert_eq!(entry.refs, branch_moved("feature", &before, &after));
+        assert_eq!(entry.head_branch.as_deref(), Some("feature"));
+        assert!(!entry.pending);
+        assert_one_event_for(&events, &path, &entry);
+    }
+
+    #[test]
+    fn a_failed_rebase_records_nothing() {
+        let (_dir, path) = init_repo();
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        let result = rebase_branch_recorded(&journals, &events, &path, "main", "no-such-branch");
+
+        assert!(
+            matches!(
+                result,
+                RebaseResult::NotPossible | RebaseResult::Error { .. }
+            ),
+            "{result:?}"
+        );
+        assert_nothing_recorded(&journals, &events, &path);
+    }
+
+    #[test]
+    fn a_rebase_stopped_on_conflicts_leaves_a_pending_entry_and_emits_nothing() {
+        let (_dir, path) = conflict_repo();
+        let before = tip(&path, "main");
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        let result = rebase_branch_recorded(&journals, &events, &path, "main", "feature");
+
+        assert!(
+            matches!(result, RebaseResult::Conflicts { .. }),
+            "{result:?}"
+        );
+        assert_pending(
+            &journals,
+            &events,
+            &path,
+            OperationKind::Rebase,
+            "Rebase main",
+            "main",
+            &before,
+        );
+    }
+
+    // interactive rebase
+
+    fn todo_dropping_the_last(path: &str, base: &str) -> Vec<RebaseTodoEntry> {
+        let mut entries = get_rebase_todo_inner(path, base).unwrap();
+        entries.last_mut().unwrap().action = "drop".into();
+        entries
+    }
+
+    #[test]
+    fn an_interactive_rebase_is_recorded_against_the_checked_out_branch() {
+        let (_dir, path) = init_repo();
+        let base = head(&path);
+        commit_file(&path, "b.txt", "b\n", "add b");
+        commit_file(&path, "c.txt", "c\n", "add c");
+        let before = head(&path);
+        let entries = todo_dropping_the_last(&path, &base);
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        let result = apply_rebase_recorded(&journals, &events, &path, &base, &entries).unwrap();
+
+        assert_eq!(result, RebaseResult::Rebased);
+        let after = head(&path);
+        let entry = only_entry(&journals, &path);
+        assert_eq!(entry.kind, OperationKind::InteractiveRebase);
+        assert_eq!(entry.label, "Interactive rebase main");
+        assert_eq!(entry.refs, branch_moved("main", &before, &after));
+        assert_eq!(entry.head_branch.as_deref(), Some("main"));
+        assert!(!entry.pending);
+        assert_one_event_for(&events, &path, &entry);
+    }
+
+    #[test]
+    fn a_failed_interactive_rebase_records_nothing() {
+        let (_dir, path) = init_repo();
+        let base = head(&path);
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        assert!(apply_rebase_recorded(&journals, &events, &path, &base, &[]).is_err());
+        assert_nothing_recorded(&journals, &events, &path);
+    }
+
+    #[test]
+    fn an_interactive_rebase_paused_on_edit_leaves_a_pending_entry_and_emits_nothing() {
+        let (_dir, path) = init_repo();
+        let base = head(&path);
+        commit_file(&path, "b.txt", "b\n", "add b");
+        commit_file(&path, "c.txt", "c\n", "add c");
+        let before = head(&path);
+        let mut entries = get_rebase_todo_inner(&path, &base).unwrap();
+        entries[0].action = "edit".into();
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        let result = apply_rebase_recorded(&journals, &events, &path, &base, &entries).unwrap();
+
+        assert!(matches!(result, RebaseResult::Paused { .. }), "{result:?}");
+        assert_pending(
+            &journals,
+            &events,
+            &path,
+            OperationKind::InteractiveRebase,
+            "Interactive rebase main",
+            "main",
+            &before,
+        );
+    }
+
+    // cherry-pick / revert
+
+    #[test]
+    fn a_cherry_pick_is_recorded_by_the_picked_commit() {
+        let (_dir, path) = init_repo();
+        git_ok(&path, &["checkout", "-b", "feature"]);
+        commit_file(&path, "b.txt", "feature content\n", "add b");
+        let picked = head(&path);
+        git_ok(&path, &["checkout", "main"]);
+        let before = head(&path);
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        let result = cherry_pick_recorded(&journals, &events, &path, &picked).unwrap();
+
+        assert_eq!(result, PatchApplyResult::Applied);
+        let entry = only_entry(&journals, &path);
+        assert_eq!(entry.kind, OperationKind::CherryPick);
+        assert_eq!(entry.label, format!("Cherry-pick {}", short(&picked)));
+        assert_eq!(entry.refs, branch_moved("main", &before, &head(&path)));
+        assert_eq!(entry.head_branch.as_deref(), Some("main"));
+        assert_one_event_for(&events, &path, &entry);
+    }
+
+    #[test]
+    fn a_failed_cherry_pick_records_nothing() {
+        let (_dir, path) = init_repo();
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        let result = cherry_pick_recorded(
+            &journals,
+            &events,
+            &path,
+            "0123456789abcdef0123456789abcdef01234567",
+        );
+
+        assert!(
+            matches!(result, Err(_) | Ok(PatchApplyResult::Error { .. })),
+            "{result:?}"
+        );
+        assert_nothing_recorded(&journals, &events, &path);
+    }
+
+    #[test]
+    fn a_cherry_pick_stopped_on_conflicts_leaves_a_pending_entry_and_emits_nothing() {
+        let (_dir, path) = conflict_repo();
+        let picked = tip(&path, "feature");
+        let before = tip(&path, "main");
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        let result = cherry_pick_recorded(&journals, &events, &path, &picked).unwrap();
+
+        assert!(
+            matches!(result, PatchApplyResult::Conflicts { .. }),
+            "{result:?}"
+        );
+        assert_pending(
+            &journals,
+            &events,
+            &path,
+            OperationKind::CherryPick,
+            &format!("Cherry-pick {}", short(&picked)),
+            "main",
+            &before,
+        );
+    }
+
+    #[test]
+    fn a_revert_is_recorded_by_the_reverted_commit() {
+        let (_dir, path) = init_repo();
+        commit_file(&path, "b.txt", "to be reverted\n", "add b");
+        let reverted = head(&path);
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        let result = revert_commit_recorded(&journals, &events, &path, &reverted).unwrap();
+
+        assert_eq!(result, PatchApplyResult::Applied);
+        let entry = only_entry(&journals, &path);
+        assert_eq!(entry.kind, OperationKind::Revert);
+        assert_eq!(entry.label, format!("Revert {}", short(&reverted)));
+        assert_eq!(entry.refs, branch_moved("main", &reverted, &head(&path)));
+        assert_eq!(entry.head_branch.as_deref(), Some("main"));
+        assert_one_event_for(&events, &path, &entry);
+    }
+
+    #[test]
+    fn a_failed_revert_records_nothing() {
+        let (_dir, path) = init_repo();
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        let result = revert_commit_recorded(
+            &journals,
+            &events,
+            &path,
+            "0123456789abcdef0123456789abcdef01234567",
+        );
+
+        assert!(
+            matches!(result, Err(_) | Ok(PatchApplyResult::Error { .. })),
+            "{result:?}"
+        );
+        assert_nothing_recorded(&journals, &events, &path);
+    }
+
+    #[test]
+    fn a_revert_stopped_on_conflicts_leaves_a_pending_entry_and_emits_nothing() {
+        let (_dir, path) = init_repo();
+        commit_file(&path, "a.txt", "two\n", "two");
+        let reverted = head(&path);
+        commit_file(&path, "a.txt", "three\n", "three");
+        let before = head(&path);
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        let result = revert_commit_recorded(&journals, &events, &path, &reverted).unwrap();
+
+        assert!(
+            matches!(result, PatchApplyResult::Conflicts { .. }),
+            "{result:?}"
+        );
+        assert_pending(
+            &journals,
+            &events,
+            &path,
+            OperationKind::Revert,
+            &format!("Revert {}", short(&reverted)),
+            "main",
+            &before,
+        );
     }
 }

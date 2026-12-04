@@ -7,7 +7,7 @@ acs: ["AC-01", "AC-02", "AC-02b", "AC-16"]
 files_hint: ["src-tauri/src/commands/staging.rs", "src-tauri/src/commands/advanced.rs", "src-tauri/src/commands/merge.rs", "src-tauri/src/commands/sequencer.rs"]
 owner: "Jhoan Moreno"
 estimate: "L"
-status: "todo"
+status: "done"
 ---
 
 # T9 — Record commit, amend, reset, rebase, merge, cherry-pick and revert

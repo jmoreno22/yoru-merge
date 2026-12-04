@@ -3,9 +3,12 @@
 //! This module also owns [`conflicted_files`], the single conflict-listing
 //! helper reused by the remote, rebase and cherry-pick paths.
 
+use super::advanced::BranchTip;
 use super::git::{blocking, validate_pathspec, validate_ref, validate_repo_path, GitCmd};
 use crate::models::{ConflictFile, MergeContent, MergeResult};
+use crate::undo::{OperationKind, StackEvents, UndoJournals};
 use std::path::{Component, Path, PathBuf};
+use tauri::{AppHandle, Manager};
 
 /// Repository-relative paths of every file with an unresolved conflict.
 ///
@@ -233,17 +236,63 @@ fn abort_merge_inner(path: &str) -> Result<(), String> {
         .map(|_| ())
 }
 
+pub(crate) fn merge_branch_recorded(
+    journals: &UndoJournals,
+    events: &impl StackEvents,
+    path: &str,
+    branch: &str,
+    squash: bool,
+    no_ff: bool,
+) -> Result<MergeResult, String> {
+    let tip = BranchTip::checked_out(path);
+    let result = merge_branch_inner(path, branch, squash, no_ff)?;
+    // A squash leaves no commit and no merge in progress: nothing to undo or finalise.
+    if let Some(tip) = tip.filter(|_| !squash) {
+        let kind = OperationKind::Merge;
+        let label = format!("Merge {branch} into {}", tip.branch);
+        match result {
+            MergeResult::Success | MergeResult::FastForward => {
+                tip.record(journals, events, path, kind, &label)
+            }
+            MergeResult::Conflicts { .. } => tip.record_stopped(journals, path, kind, &label),
+            MergeResult::UpToDate | MergeResult::Squashed => {}
+        }
+    }
+    Ok(result)
+}
+
+pub(crate) fn abort_merge_recorded(
+    journals: &UndoJournals,
+    _events: &impl StackEvents,
+    path: &str,
+) -> Result<(), String> {
+    abort_merge_inner(path)?;
+    journals.with(Path::new(path), |j| j.drop_pending());
+    Ok(())
+}
+
 // ── Tauri commands ────────────────────────────────────────────────────────────
 
 /// Merge `branch` into the current HEAD (`--no-edit`, optional squash / no-ff).
 #[tauri::command]
 pub async fn merge_branch(
+    app: AppHandle,
     path: String,
     branch: String,
     squash: bool,
     no_ff: bool,
 ) -> Result<MergeResult, String> {
-    blocking(move || merge_branch_inner(&path, &branch, squash, no_ff)).await
+    blocking(move || {
+        merge_branch_recorded(
+            &app.state::<UndoJournals>(),
+            &app,
+            &path,
+            &branch,
+            squash,
+            no_ff,
+        )
+    })
+    .await
 }
 
 /// Every file that currently has unresolved merge conflicts.
@@ -282,8 +331,8 @@ pub async fn resolve_conflict_delete(path: String, file: String) -> Result<(), S
 
 /// Abort an in-progress merge.
 #[tauri::command]
-pub async fn abort_merge(path: String) -> Result<(), String> {
-    blocking(move || abort_merge_inner(&path)).await
+pub async fn abort_merge(app: AppHandle, path: String) -> Result<(), String> {
+    blocking(move || abort_merge_recorded(&app.state::<UndoJournals>(), &app, &path)).await
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -506,5 +555,201 @@ mod tests {
     fn traversal_out_of_the_repo_is_refused() {
         let (_dir, path) = init_repo();
         assert!(get_merge_content_inner(&path, "../escape.txt").is_err());
+    }
+
+    // ── Recording into the undo journal (T9) ──────────────────────────────────
+
+    use crate::commands::git::test_support::git_ok;
+    use crate::undo::{JournalEntry, OperationKind, RecordedEvents, RefPosition};
+
+    fn tip(path: &str, branch: &str) -> String {
+        git_ok(path, &["rev-parse", branch])
+    }
+
+    fn main_moved(before: &str, after: &str) -> Vec<RefPosition> {
+        vec![RefPosition {
+            name: "refs/heads/main".into(),
+            before: Some(before.into()),
+            after: Some(after.into()),
+        }]
+    }
+
+    fn stack(journals: &UndoJournals, path: &str) -> Vec<String> {
+        journals.with(Path::new(path), |j| j.labels())
+    }
+
+    fn only_entry(journals: &UndoJournals, path: &str) -> JournalEntry {
+        journals.with(Path::new(path), |j| {
+            assert_eq!(
+                j.len(),
+                1,
+                "expected exactly one entry, got {:?}",
+                j.labels()
+            );
+            j.undo_top_mut()
+                .cloned()
+                .expect("an entry on the undo half")
+        })
+    }
+
+    fn assert_one_event_for(events: &RecordedEvents, path: &str, entry: &JournalEntry) {
+        let all = events.all();
+        assert_eq!(all.len(), 1, "expected one undo-stack-changed, got {all:?}");
+        assert_eq!(all[0].path, path);
+        assert_eq!(all[0].undo_label.as_deref(), Some(entry.label.as_str()));
+        assert_eq!(all[0].undo_kind, Some(entry.kind));
+    }
+
+    /// `feature` one commit ahead of `main`, positioned on `main`.
+    fn feature_ahead() -> (tempfile::TempDir, String) {
+        let (dir, path) = init_repo();
+        git(&path, &["checkout", "-b", "feature"]);
+        write_file(&path, "b.txt", "feature\n");
+        git_ok(&path, &["add", "b.txt"]);
+        git_ok(&path, &["commit", "-m", "feature work"]);
+        git_ok(&path, &["checkout", "main"]);
+        (dir, path)
+    }
+
+    #[test]
+    fn a_merge_is_recorded_against_the_checked_out_branch() {
+        let (_dir, path) = feature_ahead();
+        let before = tip(&path, "main");
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        let result =
+            merge_branch_recorded(&journals, &events, &path, "feature", false, true).unwrap();
+
+        assert!(matches!(result, MergeResult::Success), "{result:?}");
+        let entry = only_entry(&journals, &path);
+        assert_eq!(entry.kind, OperationKind::Merge);
+        assert_eq!(entry.label, "Merge feature into main");
+        assert_eq!(entry.refs, main_moved(&before, &tip(&path, "main")));
+        assert_eq!(entry.head_branch.as_deref(), Some("main"));
+        assert!(!entry.pending);
+        assert_one_event_for(&events, &path, &entry);
+    }
+
+    #[test]
+    fn a_merge_that_fast_forwards_is_recorded_as_a_merge() {
+        let (_dir, path) = feature_ahead();
+        let before = tip(&path, "main");
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        let result =
+            merge_branch_recorded(&journals, &events, &path, "feature", false, false).unwrap();
+
+        assert!(matches!(result, MergeResult::FastForward), "{result:?}");
+        let entry = only_entry(&journals, &path);
+        assert_eq!(entry.kind, OperationKind::Merge);
+        assert_eq!(entry.label, "Merge feature into main");
+        assert_eq!(entry.refs, main_moved(&before, &tip(&path, "feature")));
+        assert_eq!(entry.head_branch.as_deref(), Some("main"));
+        assert_one_event_for(&events, &path, &entry);
+    }
+
+    #[test]
+    fn a_merge_already_up_to_date_records_nothing() {
+        let (_dir, path) = feature_ahead();
+        git_ok(&path, &["merge", "--ff-only", "feature"]);
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        let result =
+            merge_branch_recorded(&journals, &events, &path, "feature", false, false).unwrap();
+
+        assert!(matches!(result, MergeResult::UpToDate), "{result:?}");
+        assert_eq!(stack(&journals, &path), Vec::<String>::new());
+        assert!(events.all().is_empty());
+    }
+
+    #[test]
+    fn a_squash_merge_records_nothing() {
+        let (_dir, path) = feature_ahead();
+        let before = tip(&path, "main");
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        let result =
+            merge_branch_recorded(&journals, &events, &path, "feature", true, false).unwrap();
+
+        assert!(matches!(result, MergeResult::Squashed), "{result:?}");
+        assert_eq!(tip(&path, "main"), before);
+        assert_eq!(stack(&journals, &path), Vec::<String>::new());
+        assert!(events.all().is_empty());
+    }
+
+    #[test]
+    fn a_failed_merge_records_nothing() {
+        let (_dir, path) = init_repo();
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        assert!(
+            merge_branch_recorded(&journals, &events, &path, "no-such-branch", false, false)
+                .is_err()
+        );
+
+        assert_eq!(stack(&journals, &path), Vec::<String>::new());
+        assert!(events.all().is_empty());
+    }
+
+    #[test]
+    fn a_merge_stopped_on_conflicts_is_pending_and_abort_drops_it_silently() {
+        let (_dir, path) = make_conflict_repo();
+        let before = tip(&path, "main");
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        let result =
+            merge_branch_recorded(&journals, &events, &path, "feature", false, false).unwrap();
+
+        assert!(
+            matches!(result, MergeResult::Conflicts { .. }),
+            "{result:?}"
+        );
+        let entry = only_entry(&journals, &path);
+        assert!(entry.pending, "a stopped merge must be pending: {entry:?}");
+        assert_eq!(entry.kind, OperationKind::Merge);
+        assert_eq!(entry.label, "Merge feature into main");
+        assert_eq!(entry.refs[0].name, "refs/heads/main");
+        assert_eq!(entry.refs[0].before.as_deref(), Some(before.as_str()));
+        assert!(
+            events.all().is_empty(),
+            "no event while stopped: {:?}",
+            events.all()
+        );
+
+        abort_merge_recorded(&journals, &events, &path).unwrap();
+
+        assert_eq!(tip(&path, "main"), before);
+        assert_eq!(stack(&journals, &path), Vec::<String>::new());
+        assert!(
+            events.all().is_empty(),
+            "abort emits nothing: {:?}",
+            events.all()
+        );
+    }
+
+    #[test]
+    fn aborting_a_merge_leaves_a_completed_entry_alone() {
+        let (_dir, path) = make_conflict_repo();
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+        journals.with(Path::new(&path), |j| {
+            j.push(JournalEntry::new(
+                OperationKind::Commit,
+                "Commit \"x\"",
+                vec![],
+            ))
+        });
+        assert!(!git(&path, &["merge", "feature"]).status.success());
+
+        abort_merge_recorded(&journals, &events, &path).unwrap();
+
+        assert_eq!(stack(&journals, &path), ["Commit \"x\""]);
+        assert!(events.all().is_empty());
     }
 }
