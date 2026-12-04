@@ -7,7 +7,7 @@ acs: ["AC-11"]
 files_hint: ["src/app/core/services/workspace.store.ts", "src/app/shared/ui/yoru-diff-source.ts", "src/app/shared/ui/yoru-diff-source.html", "src/app/core/services/ops/repo-ops.ts"]
 owner: "Jhoan Moreno"
 estimate: "S"
-status: "todo"
+status: "done"
 ---
 
 # T17 — Show a saved discard's diff with a Restore button

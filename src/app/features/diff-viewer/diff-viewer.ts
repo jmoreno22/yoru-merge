@@ -18,6 +18,8 @@ import {
   patchApplyFlags,
   shortSha,
 } from '../../core/utils';
+import { absoluteTime } from '../../core/utils/relative-time';
+import { RefsActions } from '../../shared/components/sidebar/refs-actions.service';
 import type { SegmentedOption } from '../../shared/ui';
 import {
   ClipboardService,
@@ -88,6 +90,7 @@ export class DiffViewer {
   private readonly repo = inject(CurrentRepoService);
   private readonly prefs = inject(PreferencesService);
   private readonly dialogs = inject(DialogsService);
+  private readonly refs = inject(RefsActions);
   private readonly clipboard = inject(ClipboardService);
 
   /**
@@ -167,8 +170,31 @@ export class DiffViewer {
         title: source.sha,
       };
     }
+    if (source.kind === 'savedDiscard') {
+      const when = absoluteTime(source.createdAt);
+      return {
+        label: `${when} · ${source.fileCount} ${source.fileCount === 1 ? 'file' : 'files'}`,
+        chip: 'Saved discard',
+        copy: when,
+        title: when,
+      };
+    }
     return null;
   });
+
+  protected readonly savedDiscard = computed(() => {
+    const source = this.diffSource();
+    return source.kind === 'savedDiscard' ? source : null;
+  });
+
+  protected async restoreSavedDiscard(id: string, fileCount: number): Promise<void> {
+    await this.repo.restoreSavedDiscardAction(id, fileCount);
+    await this.refs.loadSavedDiscards();
+    // A failed restore leaves the saved copy in the list, and the view with it.
+    if (this.repo.savedDiscards().some((entry) => entry.id === id)) return;
+    this.repo.diffSource.set({ kind: 'none' });
+    this.repo.diffText.set('');
+  }
 
   protected readonly summary = computed(() => this.view()?.summary() ?? null);
 

@@ -12,6 +12,7 @@ import {
 import { NgIcon } from '@ng-icons/core';
 import { CurrentRepoService } from '../../core/services/current-repo.service';
 import { DiffWorkspaceService } from '../../core/services/diff-workspace.service';
+import { OpsRunner } from '../../core/services/ops';
 import { TauriGitService } from '../../core/services/tauri-git.service';
 import { ToastService } from '../../core/services/toast.service';
 import { motionAllowed } from '../../core/services/view-transition';
@@ -94,6 +95,7 @@ export class CommitComposer {
   private readonly menu = inject(ContextMenuService);
   private readonly shortcuts = inject(KeyboardShortcutsService);
   private readonly toasts = inject(ToastService);
+  private readonly runner = inject(OpsRunner);
   private readonly focusRequests = inject(CommitComposerFocus);
   private readonly settings = inject(SettingsDialogService);
   private readonly workspace = inject(DiffWorkspaceService);
@@ -465,23 +467,9 @@ export class CommitComposer {
     this.announceCommit(sha);
   }
 
-  /** The commit itself is silent; the toast exists to offer the push. */
+  /** Push stays in the toolbar, palette and shortcut; the toast offers Undo. */
   private announceCommit(sha: string): void {
-    this.toasts.show({
-      kind: 'success',
-      message: `Committed ${shortSha(sha)}`,
-      key: 'commit-created',
-      action: this.hasRemote()
-        ? {
-            label: this.hasUpstream() ? 'Push' : 'Push (set upstream)',
-            run: () => {
-              void this.service.pushAction({
-                setUpstream: !this.hasUpstream(),
-              });
-            },
-          }
-        : undefined,
-    });
+    this.runner.succeed(`Committed ${shortSha(sha)}`, () => this.service.undoAction());
   }
 
   protected async confirmTag(): Promise<void> {

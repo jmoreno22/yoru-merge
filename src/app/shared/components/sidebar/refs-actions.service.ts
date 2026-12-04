@@ -7,6 +7,7 @@ import {
 } from '@angular/core';
 import type { RefInfo, SavedDiscardInfo } from '../../../core/models';
 import { CurrentRepoService } from '../../../core/services/current-repo.service';
+import { messageFromUnknown } from '../../../core/services/git-auth-error';
 import { TauriGitService } from '../../../core/services/tauri-git.service';
 import { ToastService } from '../../../core/services/toast.service';
 import {
@@ -142,7 +143,29 @@ export class RefsActions {
     }
   }
 
-  async showSavedDiscard(_id: string): Promise<void> {}
+  async showSavedDiscard(id: string): Promise<void> {
+    const path = this.repo.repo()?.path;
+    if (!path) return;
+    let diff: string;
+    try {
+      diff = await this.git.savedDiscardDiff(path, id);
+    } catch (error: unknown) {
+      this.toast.error(messageFromUnknown(error));
+      return;
+    }
+    const entry = this.repo.savedDiscards().find((candidate) => candidate.id === id);
+    if (diff.length === 0 || !entry) {
+      this.toast.info('This saved discard has nothing to show.');
+      return;
+    }
+    this.repo.diffText.set(diff);
+    this.repo.diffSource.set({
+      kind: 'savedDiscard',
+      id,
+      createdAt: entry.created_at,
+      fileCount: entry.file_count,
+    });
+  }
 
   /** Reads the active repository's saved discards into its tab state. */
   async loadSavedDiscards(): Promise<void> {

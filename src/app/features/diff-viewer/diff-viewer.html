@@ -48,6 +48,17 @@
 
         <span class="flex-1"></span>
 
+        @if (savedDiscard(); as saved) {
+          <yoru-button
+            size="sm"
+            variant="ghost"
+            icon="lucideUndo2"
+            (click)="restoreSavedDiscard(saved.id, saved.fileCount)"
+          >
+            Restore
+          </yoru-button>
+        }
+
         @if (currentFile(); as file) {
           <yoru-button
             size="sm"

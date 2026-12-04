@@ -38,7 +38,8 @@ export type WorkspaceTabId = string;
 export type DiffSource =
   | { kind: 'none' }
   | { kind: 'workingFile'; file: string; staged: boolean }
-  | { kind: 'commit'; sha: string };
+  | { kind: 'commit'; sha: string }
+  | { kind: 'savedDiscard'; id: string; createdAt: string; fileCount: number };
 
 /**
  * Every mutable field of a repo tab, with its initial value.
