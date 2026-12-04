@@ -7,7 +7,7 @@ acs: ["AC-02b", "AC-07", "AC-08", "AC-12"]
 files_hint: ["src-tauri/src/commands/staging.rs", "src-tauri/src/commands/hunks.rs", "src-tauri/src/commands/branches.rs", "src-tauri/src/commands/repo.rs"]
 owner: "Jhoan Moreno"
 estimate: "M"
-status: "todo"
+status: "done"
 ---
 
 # T11 — Keep a saved discard before every discard and forced checkout, and expire on open

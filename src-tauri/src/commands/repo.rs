@@ -121,7 +121,22 @@ pub(super) fn open_repo_inner(path: &str) -> Result<RepoInfo, String> {
 /// Open a local repository from any path inside it.
 #[tauri::command]
 pub async fn open_repo(path: String) -> Result<RepoInfo, String> {
-    blocking(move || open_repo_inner(&path)).await
+    blocking(move || {
+        let info = open_repo_inner(&path)?;
+        // Housekeeping must never keep a repository from opening.
+        let _ = expire_saved_discards(&info.path, chrono::Utc::now());
+        Ok(info)
+    })
+    .await
+}
+
+/// Removes saved discards older than seven days; `open_repo` calls it with the
+/// current time (AC-12).
+pub(crate) fn expire_saved_discards(
+    path: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<String>, String> {
+    crate::undo::discards::expire(Path::new(path), now)
 }
 
 // ── Cloning ───────────────────────────────────────────────────────────────────
@@ -563,5 +578,61 @@ mod tests {
         assert_eq!(repo_name("C:/code/YoruMerge"), "YoruMerge");
         assert_eq!(repo_name("/srv/git/thing.git"), "thing");
         assert_eq!(repo_name("/srv/git/thing/"), "thing");
+    }
+}
+
+#[cfg(test)]
+mod expiry_tests {
+    use super::*;
+    use crate::commands::git::test_support::{git_ok, init_repo, write_file};
+    use crate::models::undo::DiscardOperation;
+    use crate::models::undo::DiscardTarget;
+    use crate::undo::discards::{list, write_saved_discard};
+    use chrono::{Duration, Utc};
+
+    fn keep_at(path: &str, age: Duration) -> String {
+        write_file(path, "a.txt", "edited\n");
+        write_saved_discard(
+            Path::new(path),
+            DiscardOperation::DiscardFile,
+            &DiscardTarget::Files {
+                files: vec!["a.txt".into()],
+            },
+            Utc::now() - age,
+        )
+        .expect("keep a discard")
+    }
+
+    #[test]
+    fn opening_a_repository_removes_discards_older_than_seven_days_and_keeps_newer_ones() {
+        let (_dir, path) = init_repo();
+        let old = keep_at(&path, Duration::days(8));
+        let week_less_a_minute = keep_at(&path, Duration::days(7) - Duration::minutes(1));
+        let fresh = keep_at(&path, Duration::hours(1));
+
+        let removed = expire_saved_discards(&path, Utc::now()).unwrap();
+
+        assert_eq!(removed, vec![old]);
+        let left: Vec<String> = list(Path::new(&path))
+            .unwrap()
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        assert!(
+            left.contains(&week_less_a_minute) && left.contains(&fresh),
+            "{left:?}"
+        );
+        assert_eq!(left.len(), 2);
+    }
+
+    #[test]
+    fn a_repository_that_never_discarded_anything_opens_without_error() {
+        let (_dir, path) = init_repo();
+
+        assert_eq!(
+            expire_saved_discards(&path, Utc::now()).unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(git_ok(&path, &["status", "--porcelain"]).is_empty());
     }
 }

@@ -3,7 +3,11 @@
 use super::git::{
     blocking, validate_pathspec, validate_repo_path, GitCmd, NO_EXT_DIFF, NO_TEXTCONV,
 };
+use crate::models::undo::{DiscardOperation, DiscardTarget};
+use crate::undo::{self, discards, JournalEntry, OperationKind, StackEvents, UndoJournals};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
+use tauri::{AppHandle, Manager};
 
 /// One hunk of a file's diff, identified by its position in that diff.
 ///
@@ -221,12 +225,65 @@ pub async fn unstage_hunks(
 /// work tree, which paired with `reverse` is how selected lines are discarded.
 #[tauri::command]
 pub async fn apply_patch(
+    app: AppHandle,
     path: String,
     patch: String,
     reverse: bool,
     cached: bool,
 ) -> Result<(), String> {
-    blocking(move || apply_patch_inner(&path, &patch, reverse, cached)).await
+    blocking(move || {
+        apply_patch_recorded(
+            &app.state::<UndoJournals>(),
+            &app,
+            &path,
+            &patch,
+            reverse,
+            cached,
+        )
+    })
+    .await
+}
+
+/// Records `Discard hunk in <path>` when `reverse && !cached`, after a saved discard
+/// of every file the patch touches; staging and unstaging record nothing.
+pub(crate) fn apply_patch_recorded(
+    journals: &UndoJournals,
+    events: &impl StackEvents,
+    path: &str,
+    patch: &str,
+    reverse: bool,
+    cached: bool,
+) -> Result<(), String> {
+    if !reverse || cached {
+        return apply_patch_inner(path, patch, reverse, cached);
+    }
+    validate_repo_path(path)?;
+    let mut files = patch_paths(patch)?;
+    files.dedup();
+    let Some(first) = files.first() else {
+        return apply_patch_inner(path, patch, reverse, cached);
+    };
+    let label = format!("Discard hunk in {first}");
+
+    let worktree = Path::new(path);
+    let id = discards::write_saved_discard(
+        worktree,
+        DiscardOperation::DiscardHunk,
+        &DiscardTarget::Files { files },
+        chrono::Utc::now(),
+    )?;
+    if let Err(message) = apply_patch_inner(path, patch, reverse, cached) {
+        let _ = discards::delete(worktree, &id);
+        return Err(message);
+    }
+    // A missing stamp only makes a later undo refuse, never overwrite.
+    let _ = discards::record_post_fingerprints(worktree, &id);
+    let entry = JournalEntry {
+        saved_discard_id: Some(id),
+        ..JournalEntry::new(OperationKind::DiscardHunk, &label, Vec::new())
+    };
+    undo::record(journals, path, entry, events);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -528,5 +585,133 @@ mod tests {
 
         // A patch naming nothing at all is refused before git ever runs.
         assert!(apply_patch_inner(&path, "not a patch at all\n", false, true).is_err());
+    }
+}
+
+#[cfg(test)]
+mod discard_recording_tests {
+    use super::*;
+    use crate::commands::git::test_support::{git_ok, init_repo, write_file};
+    use crate::undo::discards::list;
+    use crate::undo::{OperationKind, RecordedEvents, UndoJournals};
+    use std::fs;
+    use std::path::Path;
+
+    const SIX_LINES: &str = "l1\nl2\nl3\nl4\nl5\nl6\n";
+
+    fn repo() -> (tempfile::TempDir, String) {
+        let (dir, path) = init_repo();
+        write_file(&path, "a.txt", SIX_LINES);
+        write_file(&path, "b.txt", SIX_LINES);
+        git_ok(&path, &["add", "."]);
+        git_ok(&path, &["commit", "-m", "six lines"]);
+        let path = crate::commands::git::git_path(Path::new(&path));
+        (dir, path)
+    }
+
+    fn edit(path: &str, name: &str) -> Vec<u8> {
+        let edited = SIX_LINES.replace("l3", "changed3").into_bytes();
+        fs::write(Path::new(path).join(name), &edited).unwrap();
+        edited
+    }
+
+    fn worktree_patch(path: &str, files: &[&str]) -> String {
+        let mut args = vec!["diff", "--no-color", "--"];
+        args.extend_from_slice(files);
+        git_ok(path, &args) + "\n"
+    }
+
+    fn copy_of(path: &str, id: &str, rel: &str) -> Option<Vec<u8>> {
+        let git_dir = git_ok(path, &["rev-parse", "--absolute-git-dir"]);
+        fs::read(
+            Path::new(&git_dir)
+                .join("yoru-merge/discards")
+                .join(id)
+                .join("files")
+                .join(rel),
+        )
+        .ok()
+    }
+
+    fn undo_label(journals: &UndoJournals, path: &str) -> Option<(OperationKind, String)> {
+        journals.with(Path::new(path), |j| {
+            j.undo_top_mut().map(|e| (e.kind, e.label.clone()))
+        })
+    }
+
+    #[test]
+    fn discarding_a_hunk_keeps_the_whole_file_first_and_records_it() {
+        let (_dir, path) = repo();
+        let edited = edit(&path, "a.txt");
+        let patch = worktree_patch(&path, &["a.txt"]);
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        apply_patch_recorded(&journals, &events, &path, &patch, true, false).unwrap();
+
+        assert_eq!(
+            fs::read(Path::new(&path).join("a.txt")).unwrap(),
+            SIX_LINES.as_bytes()
+        );
+        let saved = list(Path::new(&path)).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(copy_of(&path, &saved[0].id, "a.txt"), Some(edited));
+        // The patch alone cannot tell a hunk from a line selection (the UI sends the
+        // same flags for both), so every worktree-reverse patch is labelled a hunk.
+        assert_eq!(
+            undo_label(&journals, &path),
+            Some((OperationKind::DiscardHunk, "Discard hunk in a.txt".into()))
+        );
+        assert_eq!(events.all().len(), 1);
+    }
+
+    #[test]
+    fn a_patch_over_two_files_keeps_both_of_them() {
+        let (_dir, path) = repo();
+        let edited_a = edit(&path, "a.txt");
+        let edited_b = edit(&path, "b.txt");
+        let patch = worktree_patch(&path, &["a.txt", "b.txt"]);
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        apply_patch_recorded(&journals, &events, &path, &patch, true, false).unwrap();
+
+        let saved = list(Path::new(&path)).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(copy_of(&path, &saved[0].id, "a.txt"), Some(edited_a));
+        assert_eq!(copy_of(&path, &saved[0].id, "b.txt"), Some(edited_b));
+    }
+
+    #[test]
+    fn staging_a_patch_records_nothing_and_keeps_nothing() {
+        let (_dir, path) = repo();
+        edit(&path, "a.txt");
+        let patch = worktree_patch(&path, &["a.txt"]);
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        apply_patch_recorded(&journals, &events, &path, &patch, false, true).unwrap();
+
+        assert!(!git_ok(&path, &["diff", "--cached", "--name-only"]).is_empty());
+        assert_eq!(undo_label(&journals, &path), None);
+        assert!(events.all().is_empty());
+        assert!(list(Path::new(&path)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unstaging_a_patch_records_nothing_and_keeps_nothing() {
+        let (_dir, path) = repo();
+        edit(&path, "a.txt");
+        git_ok(&path, &["add", "a.txt"]);
+        let patch = git_ok(&path, &["diff", "--cached", "--no-color"]) + "\n";
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        apply_patch_recorded(&journals, &events, &path, &patch, true, true).unwrap();
+
+        assert!(git_ok(&path, &["diff", "--cached", "--name-only"]).is_empty());
+        assert_eq!(undo_label(&journals, &path), None);
+        assert!(events.all().is_empty());
+        assert!(list(Path::new(&path)).unwrap().is_empty());
     }
 }

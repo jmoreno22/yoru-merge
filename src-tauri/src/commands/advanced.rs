@@ -391,7 +391,7 @@ pub(crate) fn reset_to_commit_recorded(
     }
     let tip = BranchTip::checked_out(path);
     let kept = if mode == "hard" {
-        match keep_tracked_changes(path) {
+        match keep_tracked_changes(path, DiscardOperation::HardReset) {
             Ok(kept) => kept,
             Err(message) => return ResetResult::Error { message },
         }
@@ -435,9 +435,14 @@ pub(crate) fn reset_to_commit_recorded(
     result
 }
 
-/// Keeps every tracked change a hard reset is about to overwrite; `None` when
-/// the tree is clean. On `Err` nothing was kept and the message names the file.
-fn keep_tracked_changes(path: &str) -> Result<Option<String>, String> {
+/// Keeps every tracked change a hard reset or forced checkout is about to
+/// overwrite; `None` when the tree is clean. On `Err` nothing was kept and the
+/// message names the file.
+pub(crate) fn keep_tracked_changes(
+    path: &str,
+    operation: DiscardOperation,
+) -> Result<Option<String>, String> {
+    validate_repo_path(path)?;
     let dirty = GitCmd::in_repo(path)
         .args(["diff", "--name-only", "-z", "HEAD", "--"])
         .run()?;
@@ -446,7 +451,7 @@ fn keep_tracked_changes(path: &str) -> Result<Option<String>, String> {
     }
     discards::write_saved_discard(
         Path::new(path),
-        DiscardOperation::HardReset,
+        operation,
         &DiscardTarget::TrackedChanges,
         chrono::Utc::now(),
     )

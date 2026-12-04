@@ -2,7 +2,8 @@
 
 use super::advanced::BranchTip;
 use super::git::{blocking, validate_message, validate_pathspec, validate_repo_path, GitCmd};
-use crate::undo::{OperationKind, StackEvents, UndoJournals};
+use crate::models::undo::{DiscardOperation, DiscardTarget};
+use crate::undo::{self, discards, JournalEntry, OperationKind, StackEvents, UndoJournals};
 use std::collections::HashSet;
 use std::path::Path;
 use tauri::{AppHandle, Manager};
@@ -366,8 +367,309 @@ pub async fn get_head_commit_message(path: String) -> Result<String, String> {
 
 /// Discard work-tree changes; an empty `files` means everything.
 #[tauri::command]
-pub async fn discard_changes(path: String, files: Vec<String>) -> Result<Vec<String>, String> {
-    blocking(move || discard_changes_inner(&path, &files)).await
+pub async fn discard_changes(
+    app: AppHandle,
+    path: String,
+    files: Vec<String>,
+) -> Result<Vec<String>, String> {
+    blocking(move || discard_changes_recorded(&app.state::<UndoJournals>(), &app, &path, &files))
+        .await
+}
+
+/// Saved discard first, then the discard, then one journal entry (AC-07, AC-08).
+pub(crate) fn discard_changes_recorded(
+    journals: &UndoJournals,
+    events: &impl StackEvents,
+    path: &str,
+    files: &[String],
+) -> Result<Vec<String>, String> {
+    validate_repo_path(path)?;
+    validate_files(files)?;
+
+    let (kept, operation, kind, label) = match files {
+        [] => (
+            dirty_paths(path)?,
+            DiscardOperation::DiscardAll,
+            OperationKind::DiscardAll,
+            "Discard all changes".to_string(),
+        ),
+        [one] => (
+            files.to_vec(),
+            DiscardOperation::DiscardFile,
+            OperationKind::DiscardFile,
+            format!("Discard {one}"),
+        ),
+        _ => (
+            files.to_vec(),
+            DiscardOperation::DiscardFile,
+            OperationKind::DiscardFile,
+            format!("Discard {} files", files.len()),
+        ),
+    };
+    if kept.is_empty() {
+        return discard_changes_inner(path, files);
+    }
+
+    let worktree = Path::new(path);
+    let id = discards::write_saved_discard(
+        worktree,
+        operation,
+        &DiscardTarget::Files { files: kept },
+        chrono::Utc::now(),
+    )?;
+    let discarded = match discard_changes_inner(path, files) {
+        Ok(discarded) => discarded,
+        Err(message) => {
+            let _ = discards::delete(worktree, &id);
+            return Err(message);
+        }
+    };
+    // A missing stamp only makes a later undo refuse, never overwrite.
+    let _ = discards::record_post_fingerprints(worktree, &id);
+    let entry = JournalEntry {
+        saved_discard_id: Some(id),
+        ..JournalEntry::new(kind, &label, Vec::new())
+    };
+    undo::record(journals, path, entry, events);
+    Ok(discarded)
+}
+
+#[cfg(test)]
+mod discard_recording_tests {
+    use super::*;
+    use crate::commands::git::test_support::{git_ok, init_repo, write_file};
+    use crate::models::undo::{DiscardOperation, UndoOutcome};
+    use crate::undo::discards::list;
+    use crate::undo::{JournalEntry, OperationKind, RecordedEvents, UndoJournals};
+    use std::fs;
+
+    /// Forward slashes, as the UI hands every path over.
+    fn repo() -> (tempfile::TempDir, String) {
+        let (dir, path) = init_repo();
+        write_file(&path, "b.txt", "b1\n");
+        git_ok(&path, &["add", "."]);
+        git_ok(&path, &["commit", "-m", "add b"]);
+        let path = crate::commands::git::git_path(Path::new(&path));
+        (dir, path)
+    }
+
+    fn names(files: &[&str]) -> Vec<String> {
+        files.iter().map(|f| f.to_string()).collect()
+    }
+
+    fn saved_ids(path: &str) -> Vec<String> {
+        list(Path::new(path))
+            .expect("list saved discards")
+            .into_iter()
+            .map(|d| d.id)
+            .collect()
+    }
+
+    /// Bytes of `rel` inside the saved discard `id`.
+    fn copy_of(path: &str, id: &str, rel: &str) -> Option<Vec<u8>> {
+        let git_dir = git_ok(path, &["rev-parse", "--absolute-git-dir"]);
+        let file = Path::new(&git_dir)
+            .join("yoru-merge/discards")
+            .join(id)
+            .join("files")
+            .join(rel);
+        fs::read(file).ok()
+    }
+
+    fn entries(journals: &UndoJournals, path: &str) -> Vec<JournalEntry> {
+        journals.with(Path::new(path), |j| {
+            let mut all = Vec::new();
+            while let Some(top) = j.undo_top_mut().map(|e| e.clone()) {
+                j.step_back();
+                all.push(top);
+            }
+            all
+        })
+    }
+
+    #[cfg(windows)]
+    fn lock_against_reading(path: &Path) -> impl Sized {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .expect("lock file")
+    }
+
+    #[cfg(unix)]
+    fn lock_against_reading(path: &Path) -> impl Sized {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).expect("chmod");
+    }
+
+    #[test]
+    fn discarding_one_file_keeps_its_bytes_and_records_one_entry_and_one_event() {
+        let (_dir, path) = repo();
+        fs::write(Path::new(&path).join("a.txt"), b"edited\r\nno newline").unwrap();
+        let refs_before = git_ok(&path, &["for-each-ref"]);
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        let discarded =
+            discard_changes_recorded(&journals, &events, &path, &names(&["a.txt"])).unwrap();
+
+        assert_eq!(discarded, names(&["a.txt"]));
+        assert_eq!(fs::read(Path::new(&path).join("a.txt")).unwrap(), b"v1\n");
+        let ids = saved_ids(&path);
+        assert_eq!(ids.len(), 1, "one saved discard: {ids:?}");
+        assert_eq!(
+            copy_of(&path, &ids[0], "a.txt").as_deref(),
+            Some(&b"edited\r\nno newline"[..])
+        );
+        let recorded = entries(&journals, &path);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].kind, OperationKind::DiscardFile);
+        assert_eq!(recorded[0].label, "Discard a.txt");
+        assert_eq!(
+            recorded[0].saved_discard_id.as_deref(),
+            Some(ids[0].as_str())
+        );
+        assert_eq!(events.all().len(), 1);
+        assert_eq!(git_ok(&path, &["for-each-ref"]), refs_before);
+    }
+
+    #[test]
+    fn discarding_several_files_keeps_them_all_under_one_entry_labelled_by_count() {
+        let (_dir, path) = repo();
+        fs::write(Path::new(&path).join("a.txt"), "edited a\n").unwrap();
+        fs::write(Path::new(&path).join("b.txt"), "edited b\n").unwrap();
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        discard_changes_recorded(&journals, &events, &path, &names(&["a.txt", "b.txt"])).unwrap();
+
+        let ids = saved_ids(&path);
+        assert_eq!(ids.len(), 1);
+        assert_eq!(
+            copy_of(&path, &ids[0], "a.txt").as_deref(),
+            Some(&b"edited a\n"[..])
+        );
+        assert_eq!(
+            copy_of(&path, &ids[0], "b.txt").as_deref(),
+            Some(&b"edited b\n"[..])
+        );
+        let recorded = entries(&journals, &path);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].kind, OperationKind::DiscardFile);
+        assert_eq!(recorded[0].label, "Discard 2 files");
+        assert_eq!(events.all().len(), 1);
+    }
+
+    #[test]
+    fn discarding_everything_keeps_tracked_and_untracked_files_and_leaves_staged_content() {
+        let (_dir, path) = repo();
+        fs::write(Path::new(&path).join("b.txt"), "staged b\n").unwrap();
+        git_ok(&path, &["add", "b.txt"]);
+        let staged_before = git_ok(&path, &["diff", "--cached"]);
+        fs::write(Path::new(&path).join("a.txt"), "edited a\n").unwrap();
+        fs::write(Path::new(&path).join("new.txt"), "untracked\n").unwrap();
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        discard_changes_recorded(&journals, &events, &path, &[]).unwrap();
+
+        assert_eq!(fs::read(Path::new(&path).join("a.txt")).unwrap(), b"v1\n");
+        assert!(!Path::new(&path).join("new.txt").exists());
+        assert_eq!(git_ok(&path, &["diff", "--cached"]), staged_before);
+        let ids = saved_ids(&path);
+        assert_eq!(ids.len(), 1);
+        assert_eq!(
+            copy_of(&path, &ids[0], "a.txt").as_deref(),
+            Some(&b"edited a\n"[..])
+        );
+        assert_eq!(
+            copy_of(&path, &ids[0], "new.txt").as_deref(),
+            Some(&b"untracked\n"[..]),
+            "an untracked file removed by discard all is kept"
+        );
+        let recorded = entries(&journals, &path);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].kind, OperationKind::DiscardAll);
+        assert_eq!(recorded[0].label, "Discard all changes");
+        assert_eq!(events.all().len(), 1);
+    }
+
+    #[test]
+    fn discarding_an_untracked_file_by_name_keeps_it() {
+        let (_dir, path) = repo();
+        fs::write(Path::new(&path).join("new.txt"), "untracked\n").unwrap();
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        discard_changes_recorded(&journals, &events, &path, &names(&["new.txt"])).unwrap();
+
+        assert!(!Path::new(&path).join("new.txt").exists());
+        let ids = saved_ids(&path);
+        assert_eq!(ids.len(), 1);
+        assert_eq!(
+            copy_of(&path, &ids[0], "new.txt").as_deref(),
+            Some(&b"untracked\n"[..])
+        );
+    }
+
+    #[test]
+    fn a_copy_failure_names_the_file_and_discards_nothing() {
+        let (_dir, path) = repo();
+        fs::write(Path::new(&path).join("a.txt"), "edited a\n").unwrap();
+        fs::write(Path::new(&path).join("b.txt"), "edited b\n").unwrap();
+        let _guard = lock_against_reading(&Path::new(&path).join("b.txt"));
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        let err = discard_changes_recorded(&journals, &events, &path, &names(&["a.txt", "b.txt"]))
+            .expect_err("a file that cannot be kept must stop the discard");
+
+        assert!(err.contains("b.txt"), "the error names the file: {err}");
+        assert_eq!(
+            fs::read(Path::new(&path).join("a.txt")).unwrap(),
+            b"edited a\n"
+        );
+        assert!(saved_ids(&path).is_empty(), "no folder is left behind");
+        assert!(entries(&journals, &path).is_empty());
+        assert!(events.all().is_empty());
+    }
+
+    #[test]
+    fn a_recorded_file_discard_is_undone_through_the_undo_command() {
+        let (_dir, path) = repo();
+        fs::write(Path::new(&path).join("a.txt"), b"edited\r\nno newline").unwrap();
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+        discard_changes_recorded(&journals, &events, &path, &names(&["a.txt"])).unwrap();
+
+        let outcome = crate::commands::undo::undo_inner(&journals, &events, &path);
+
+        assert_eq!(
+            outcome,
+            UndoOutcome::Done {
+                label: "Discard a.txt".into()
+            }
+        );
+        assert_eq!(
+            fs::read(Path::new(&path).join("a.txt")).unwrap(),
+            b"edited\r\nno newline"
+        );
+    }
+
+    #[test]
+    fn the_saved_discard_is_tagged_with_the_operation_that_made_it() {
+        let (_dir, path) = repo();
+        fs::write(Path::new(&path).join("a.txt"), "edited\n").unwrap();
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+        discard_changes_recorded(&journals, &events, &path, &[]).unwrap();
+
+        let saved = list(Path::new(&path)).unwrap();
+
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].operation, DiscardOperation::DiscardAll);
+    }
 }
 
 /// Append `pattern` to `.gitignore` and untrack it when needed.

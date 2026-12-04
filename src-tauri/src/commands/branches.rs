@@ -3,9 +3,12 @@
 use super::git::{blocking, validate_ref, validate_repo_path, validate_revision, GitCmd};
 use super::git_auth::{auth_error_message, is_auth_error};
 use super::repo::head_branch;
+use crate::models::undo::DiscardOperation;
 use crate::models::{BranchInfo, BranchList, CheckoutResult, FastForwardResult, TagInfo};
+use crate::undo::discards;
 use git2::{Oid, Repository};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 /// Files git named in a "would be overwritten" refusal.
@@ -449,7 +452,36 @@ pub async fn checkout_branch(
     create_tracking: bool,
     force: bool,
 ) -> Result<CheckoutResult, String> {
-    blocking(move || Ok(checkout_branch_inner(&path, &name, create_tracking, force))).await
+    blocking(move || Ok(checkout_branch_saved(&path, &name, create_tracking, force))).await
+}
+
+/// `checkout_branch_inner`, keeping a saved discard of the tracked changes first
+/// when `force` would overwrite them. Not undoable (AC-02b): no journal entry, no event.
+pub(crate) fn checkout_branch_saved(
+    path: &str,
+    name: &str,
+    create_tracking: bool,
+    force: bool,
+) -> CheckoutResult {
+    if !force {
+        return checkout_branch_inner(path, name, create_tracking, force);
+    }
+    let kept = match super::advanced::keep_tracked_changes(path, DiscardOperation::ForcedCheckout) {
+        Ok(kept) => kept,
+        Err(message) => return CheckoutResult::Error { message },
+    };
+
+    let result = checkout_branch_inner(path, name, create_tracking, force);
+    if let Some(id) = kept {
+        let worktree = Path::new(path);
+        if result == CheckoutResult::Success {
+            // A missing stamp only makes a later restore refuse, never overwrite.
+            let _ = discards::record_post_fingerprints(worktree, &id);
+        } else {
+            let _ = discards::delete(worktree, &id);
+        }
+    }
+    result
 }
 
 /// Fetch `branch`'s upstream and fast-forward it when possible.
@@ -910,5 +942,130 @@ mod tests {
     fn invalid_paths_are_rejected() {
         assert!(listing("").is_err());
         assert!(list_tags_inner("--exec=calc").is_err());
+    }
+}
+
+#[cfg(test)]
+mod discard_recording_tests {
+    use super::*;
+    use crate::commands::git::test_support::{git_ok, init_repo, write_file};
+    use crate::models::undo::DiscardOperation;
+    use crate::undo::discards::list;
+    use std::fs;
+    use std::path::Path;
+
+    /// `main` has a dirty `a.txt` that `feature` also changed, plus an untracked file.
+    fn dirty_repo() -> (tempfile::TempDir, String) {
+        let (dir, path) = init_repo();
+        git_ok(&path, &["checkout", "-b", "feature"]);
+        write_file(&path, "a.txt", "feature\n");
+        git_ok(&path, &["commit", "-am", "feature"]);
+        git_ok(&path, &["checkout", "main"]);
+        write_file(&path, "a.txt", "dirty\n");
+        write_file(&path, "scratch.txt", "untracked\n");
+        let path = crate::commands::git::git_path(Path::new(&path));
+        (dir, path)
+    }
+
+    fn copy_of(path: &str, id: &str, rel: &str) -> Option<Vec<u8>> {
+        let git_dir = git_ok(path, &["rev-parse", "--absolute-git-dir"]);
+        fs::read(
+            Path::new(&git_dir)
+                .join("yoru-merge/discards")
+                .join(id)
+                .join("files")
+                .join(rel),
+        )
+        .ok()
+    }
+
+    #[cfg(windows)]
+    fn lock_against_reading(path: &Path) -> impl Sized {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .expect("lock file")
+    }
+
+    #[cfg(unix)]
+    fn lock_against_reading(path: &Path) -> impl Sized {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).expect("chmod");
+    }
+
+    #[test]
+    fn a_forced_checkout_over_changes_keeps_a_saved_discard_first() {
+        let (_dir, path) = dirty_repo();
+
+        let result = checkout_branch_saved(&path, "feature", false, true);
+
+        assert_eq!(result, CheckoutResult::Success);
+        assert_eq!(
+            fs::read(Path::new(&path).join("a.txt")).unwrap(),
+            b"feature\n"
+        );
+        let saved = list(Path::new(&path)).unwrap();
+        assert_eq!(saved.len(), 1, "one saved discard: {saved:?}");
+        assert_eq!(saved[0].operation, DiscardOperation::ForcedCheckout);
+        assert_eq!(
+            copy_of(&path, &saved[0].id, "a.txt"),
+            Some(b"dirty\n".to_vec())
+        );
+        assert!(
+            Path::new(&path).join("scratch.txt").exists(),
+            "force never removes untracked files"
+        );
+    }
+
+    #[test]
+    fn a_forced_checkout_over_a_clean_tree_keeps_nothing() {
+        let (_dir, path) = dirty_repo();
+        git_ok(&path, &["checkout", "--", "a.txt"]);
+
+        let result = checkout_branch_saved(&path, "feature", false, true);
+
+        assert_eq!(result, CheckoutResult::Success);
+        assert!(list(Path::new(&path)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_checkout_without_force_keeps_nothing_even_when_refused() {
+        let (_dir, path) = dirty_repo();
+
+        let result = checkout_branch_saved(&path, "feature", false, false);
+
+        assert_eq!(
+            result,
+            CheckoutResult::WouldOverwrite {
+                files: vec!["a.txt".to_string()]
+            }
+        );
+        assert!(list(Path::new(&path)).unwrap().is_empty());
+        assert_eq!(
+            fs::read(Path::new(&path).join("a.txt")).unwrap(),
+            b"dirty\n"
+        );
+    }
+
+    #[test]
+    fn a_copy_failure_stops_the_forced_checkout_and_names_the_file() {
+        let (_dir, path) = dirty_repo();
+        let _guard = lock_against_reading(&Path::new(&path).join("a.txt"));
+
+        let result = checkout_branch_saved(&path, "feature", false, true);
+
+        match result {
+            CheckoutResult::Error { message } => {
+                assert!(
+                    message.contains("a.txt"),
+                    "the error names the file: {message}"
+                );
+            }
+            other => panic!("expected the error channel, got {other:?}"),
+        }
+        assert_eq!(git_ok(&path, &["branch", "--show-current"]), "main");
+        assert!(list(Path::new(&path)).unwrap().is_empty());
     }
 }
