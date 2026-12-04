@@ -21,6 +21,7 @@ import {
   type RepoConfig,
   type RepoInfo,
   type RepoStateInfo,
+  type SavedDiscardInfo,
   type StashEntry,
   type TagInfo,
   type WorkingChanges,
@@ -53,6 +54,11 @@ function repoStateDefaults() {
     tags: [] as TagInfo[],
     graphData: null as GraphData | null,
     repoState: CLEAN_REPO_STATE as RepoStateInfo,
+
+    /** Heads of the undo and redo stacks; `null` is an empty side. */
+    undoLabel: null as string | null,
+    redoLabel: null as string | null,
+    savedDiscards: [] as SavedDiscardInfo[],
 
     /** Shared scroll position between commit list and branch graph. */
     listScrollTop: 0,
@@ -189,6 +195,9 @@ export class RepoState {
   readonly tags = this.fields.tags;
   readonly graphData = this.fields.graphData;
   readonly repoState = this.fields.repoState;
+  readonly undoLabel = this.fields.undoLabel;
+  readonly redoLabel = this.fields.redoLabel;
+  readonly savedDiscards = this.fields.savedDiscards;
 
   // ── selection & diff ──────────────────────────────────────────────────
   readonly listScrollTop = this.fields.listScrollTop;

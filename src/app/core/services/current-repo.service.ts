@@ -31,6 +31,7 @@ import type {
   RepoWatchErrorPayload,
   ResetResult,
   SequencerResult,
+  UndoStackChanged,
   WritableConfigKey,
 } from '../models';
 import type { PatchApplyFlags } from '../utils/patch-builder';
@@ -55,11 +56,12 @@ import {
   StashOps,
   SystemOps,
 } from './ops';
-import type {
-  CloneOptions,
-  ConflictSide,
-  ResetMode,
-  StashSaveOptions,
+import {
+  type CloneOptions,
+  type ConflictSide,
+  type ResetMode,
+  type StashSaveOptions,
+  TauriGitService,
 } from './tauri-git.service';
 import { WATCHER_DEBOUNCE_MS, watcherHoldMs } from './watcher-timing';
 import { RepoState, WorkspaceStore } from './workspace.store';
@@ -78,6 +80,7 @@ export type { DiffSource } from './workspace.store';
 @Injectable({ providedIn: 'root' })
 export class CurrentRepoService {
   private readonly workspace = inject(WorkspaceStore);
+  private readonly git = inject(TauriGitService);
   private readonly repoOps = inject(RepoOps);
   private readonly historyOps = inject(HistoryOps);
   private readonly stagingOps = inject(StagingOps);
@@ -114,6 +117,21 @@ export class CurrentRepoService {
     const path = active.path;
     if (!path) return;
     untracked(() => void this.openRepo(path));
+  });
+
+  /**
+   * Seeds the undo labels of the active tab once it is open, and again each time
+   * a tab is activated. The computed keeps the effect off `repo()` rewrites.
+   */
+  private readonly activeOpenTab = computed(() => {
+    const active = this.workspace.activeRepoState();
+    return active && active.repo() !== null ? active : null;
+  });
+
+  // biome-ignore lint/correctness/noUnusedPrivateClassMembers: effect keeps the undo-summary subscription alive.
+  private readonly _undoSummaryEffect = effect(() => {
+    const state = this.activeOpenTab();
+    if (state) untracked(() => void this.seedUndoSummary(state));
   });
 
   // ── state ──────────────────────────────────────────────────────────────
@@ -846,6 +864,12 @@ export class CurrentRepoService {
       await listen<RepoWatchErrorPayload>('repo-watch-error', (event) => {
         this.workspace.reportWatchError(event.payload.path, event.payload.message);
       });
+      await listen<UndoStackChanged>('undo-stack-changed', (event) => {
+        const state = this.workspace.findByPath(event.payload.path);
+        if (!state) return;
+        state.undoLabel.set(event.payload.undo_label);
+        state.redoLabel.set(event.payload.redo_label);
+      });
       this.repoUnlisten = await listen<RepoChangedPayload>('repo-changed', (event) => {
         const state = this.workspace.findByPath(event.payload.path);
         if (!state) return;
@@ -874,6 +898,16 @@ export class CurrentRepoService {
       });
     } catch {
       this.repoUnlisten = undefined;
+    }
+  }
+
+  private async seedUndoSummary(state: RepoState): Promise<void> {
+    try {
+      const summary = await this.git.undoSummary(state.repo()?.path ?? state.path);
+      state.undoLabel.set(summary.undo_label);
+      state.redoLabel.set(summary.redo_label);
+    } catch {
+      // The labels only enable a button; a failed read leaves the last known ones.
     }
   }
 

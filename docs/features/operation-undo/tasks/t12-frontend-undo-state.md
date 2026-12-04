@@ -7,7 +7,7 @@ acs: ["AC-06", "AC-18"]
 files_hint: ["src/app/core/models/undo.model.ts", "src/app/core/services/tauri-git.service.ts", "src/app/core/services/workspace.store.ts", "src/app/core/services/current-repo.service.ts", "src/testing/tauri-git-stub.ts"]
 owner: "Jhoan Moreno"
 estimate: "M"
-status: "todo"
+status: "done"
 ---
 
 # T12 — Mirror the undo models in TS and route the stack event into RepoState

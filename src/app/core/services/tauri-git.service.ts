@@ -11,6 +11,8 @@ import type {
   ConflictFile,
   ConflictSide,
   DiffStats,
+  DiscardPreview,
+  DiscardTarget,
   FastForwardResult,
   FetchProgress,
   FileSource,
@@ -33,9 +35,12 @@ import type {
   RepoStateInfo,
   ResetMode,
   ResetResult,
+  SavedDiscardInfo,
   SequencerResult,
   StashEntry,
   TagInfo,
+  UndoOutcome,
+  UndoSummary,
   WorkingChanges,
   WritableConfigKey,
 } from '../models';
@@ -649,6 +654,40 @@ export class TauriGitService {
 
   stashShow(path: string, index: number): Promise<string> {
     return invoke<string>('stash_show', { path, index });
+  }
+
+  // -- Undo -----------------------------------------------------------------
+
+  undo(path: string): Promise<UndoOutcome> {
+    return invoke<UndoOutcome>('undo', { path });
+  }
+
+  redo(path: string): Promise<UndoOutcome> {
+    return invoke<UndoOutcome>('redo', { path });
+  }
+
+  undoSummary(path: string): Promise<UndoSummary> {
+    return invoke<UndoSummary>('undo_summary', { path });
+  }
+
+  previewDiscard(path: string, target: DiscardTarget): Promise<DiscardPreview> {
+    return invoke<DiscardPreview>('preview_discard', { path, target });
+  }
+
+  listSavedDiscards(path: string): Promise<SavedDiscardInfo[]> {
+    return invoke<SavedDiscardInfo[]>('list_saved_discards', { path });
+  }
+
+  savedDiscardDiff(path: string, id: string): Promise<string> {
+    return invoke<string>('saved_discard_diff', { path, id });
+  }
+
+  restoreSavedDiscard(path: string, id: string): Promise<UndoOutcome> {
+    return invoke<UndoOutcome>('restore_saved_discard', { path, id });
+  }
+
+  deleteSavedDiscard(path: string, id: string): Promise<void> {
+    return invoke<void>('delete_saved_discard', { path, id });
   }
 
   stashBranch(path: string, index: number, branchName: string): Promise<void> {

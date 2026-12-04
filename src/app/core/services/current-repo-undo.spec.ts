@@ -1,0 +1,135 @@
+// @vitest-environment jsdom
+import { provideZonelessChangeDetection } from '@angular/core';
+import { TestBed } from '@angular/core/testing';
+import { emit } from '@tauri-apps/api/event';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { gitResponses, TEST_REPO } from '../../../testing/repo-fixtures';
+import {
+  installTauriEventBridge,
+  restoreTauriEventBridge,
+} from '../../../testing/tauri-events';
+import { createTauriGitStub, type TauriGitStub } from '../../../testing/tauri-git-stub';
+import type { UndoStackChanged, UndoSummary } from '../models';
+import { CurrentRepoService } from './current-repo.service';
+import { TauriGitService } from './tauri-git.service';
+import { WorkspaceStore } from './workspace.store';
+
+const PATH_A = '/work/a';
+const PATH_B = '/work/b';
+
+const summary = (undo: string | null, redo: string | null): UndoSummary => ({
+  undo_label: undo,
+  redo_label: redo,
+});
+
+const stackChanged = (
+  path: string,
+  undo: string | null,
+  redo: string | null,
+): Promise<void> =>
+  emit('undo-stack-changed', {
+    path,
+    undo_label: undo,
+    redo_label: redo,
+  } satisfies UndoStackChanged);
+
+describe('undo state of the open tabs', () => {
+  let stub: TauriGitStub;
+  let repo: CurrentRepoService;
+  let workspace: WorkspaceStore;
+
+  const summaryCalls = () =>
+    stub.calls.filter((call) => call.command === 'undo_summary');
+  const tab = (path: string) => {
+    const state = workspace.findByPath(path);
+    if (!state) throw new Error(`tab ${path} is not open`);
+    return state;
+  };
+  const open = async (path: string) => {
+    stub.responses['open_repo'] = { ...TEST_REPO, path };
+    await repo.openRepo(path);
+    TestBed.tick();
+  };
+
+  beforeEach(async () => {
+    stub = createTauriGitStub(gitResponses({ undo_summary: summary(null, null) }));
+    TestBed.configureTestingModule({
+      providers: [
+        provideZonelessChangeDetection(),
+        { provide: TauriGitService, useValue: stub.service },
+      ],
+    });
+    installTauriEventBridge();
+    repo = TestBed.inject(CurrentRepoService);
+    workspace = TestBed.inject(WorkspaceStore);
+  });
+
+  const openBoth = async () => {
+    await open(PATH_A);
+    await open(PATH_B);
+  };
+
+  afterEach(() => {
+    restoreTauriEventBridge();
+  });
+
+  it('reads undo_summary for a tab when it opens and seeds its labels', async () => {
+    stub.responses['undo_summary'] = summary('Commit "Seed"', null);
+    await openBoth();
+    await vi.waitFor(() => expect(tab(PATH_A).undoLabel()).toBe('Commit "Seed"'));
+
+    expect(summaryCalls().map((call) => call.args)).toContainEqual([PATH_A]);
+    expect(tab(PATH_A).redoLabel()).toBeNull();
+  });
+
+  it('reads undo_summary again when an open tab is activated', async () => {
+    await openBoth();
+    await vi.waitFor(() => expect(summaryCalls().length).toBeGreaterThanOrEqual(2));
+    const before = summaryCalls().length;
+    stub.responses['undo_summary'] = summary(null, 'Reset to "abc"');
+
+    workspace.setActive(tab(PATH_A).tabId);
+    TestBed.tick();
+
+    await vi.waitFor(() => expect(summaryCalls().length).toBe(before + 1));
+    expect(summaryCalls().at(-1)?.args).toEqual([PATH_A]);
+    await vi.waitFor(() => expect(tab(PATH_A).redoLabel()).toBe('Reset to "abc"'));
+    expect(tab(PATH_A).undoLabel()).toBeNull();
+  });
+
+  it('updates only the matching tab when undo-stack-changed arrives', async () => {
+    await openBoth();
+
+    await stackChanged(PATH_B, 'Delete branch feature/x', 'Commit "Seed"');
+
+    await vi.waitFor(() =>
+      expect(tab(PATH_B).undoLabel()).toBe('Delete branch feature/x'),
+    );
+    expect(tab(PATH_B).redoLabel()).toBe('Commit "Seed"');
+    expect(tab(PATH_A).undoLabel()).toBeNull();
+    expect(tab(PATH_A).redoLabel()).toBeNull();
+  });
+
+  it('clears a label when the event carries null for that side', async () => {
+    await openBoth();
+    await stackChanged(PATH_A, 'Commit "Seed"', 'Reset to "abc"');
+    await vi.waitFor(() => expect(tab(PATH_A).undoLabel()).toBe('Commit "Seed"'));
+
+    await stackChanged(PATH_A, 'Commit "Seed"', null);
+
+    await vi.waitFor(() => expect(tab(PATH_A).redoLabel()).toBeNull());
+    expect(tab(PATH_A).undoLabel()).toBe('Commit "Seed"');
+  });
+
+  it('leaves every tab untouched when the event names a path nobody has open', async () => {
+    await openBoth();
+
+    await stackChanged('/work/elsewhere', 'Delete branch feature/x', 'Other');
+    // A positive event afterwards proves the listener was alive, so the silence above counts.
+    await stackChanged(PATH_A, 'Marker', null);
+    await vi.waitFor(() => expect(tab(PATH_A).undoLabel()).toBe('Marker'));
+
+    expect(tab(PATH_B).undoLabel()).toBeNull();
+    expect(tab(PATH_B).redoLabel()).toBeNull();
+  });
+});

@@ -16,4 +16,5 @@ export * from './repo.model';
 export * from './repo-state.model';
 export * from './sequencer.model';
 export * from './stash.model';
+export * from './undo.model';
 export * from './watcher.model';
