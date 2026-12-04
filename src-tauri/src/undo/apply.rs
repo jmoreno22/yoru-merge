@@ -262,7 +262,7 @@ fn check_relative(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn fingerprints(repo: &str, paths: &[String]) -> Vec<FileFingerprint> {
+pub(crate) fn fingerprints(repo: &str, paths: &[String]) -> Vec<FileFingerprint> {
     paths
         .iter()
         .map(|p| FileFingerprint {

@@ -414,7 +414,9 @@ pub(crate) fn discard_changes_recorded(
     let id = discards::write_saved_discard(
         worktree,
         operation,
-        &DiscardTarget::Files { files: kept },
+        &DiscardTarget::Files {
+            files: kept.clone(),
+        },
         chrono::Utc::now(),
     )?;
     let discarded = match discard_changes_inner(path, files) {
@@ -428,6 +430,7 @@ pub(crate) fn discard_changes_recorded(
     let _ = discards::record_post_fingerprints(worktree, &id);
     let entry = JournalEntry {
         saved_discard_id: Some(id),
+        touched_files: undo::apply::fingerprints(path, &kept),
         ..JournalEntry::new(kind, &label, Vec::new())
     };
     undo::record(journals, path, entry, events);

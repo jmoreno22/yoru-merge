@@ -3,6 +3,9 @@ pub mod checks;
 pub mod discards;
 pub mod entry;
 pub mod observe;
+
+#[cfg(test)]
+mod matrix_tests;
 pub use entry::*;
 
 use std::collections::HashMap;

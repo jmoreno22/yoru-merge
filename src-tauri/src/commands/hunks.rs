@@ -269,7 +269,9 @@ pub(crate) fn apply_patch_recorded(
     let id = discards::write_saved_discard(
         worktree,
         DiscardOperation::DiscardHunk,
-        &DiscardTarget::Files { files },
+        &DiscardTarget::Files {
+            files: files.clone(),
+        },
         chrono::Utc::now(),
     )?;
     if let Err(message) = apply_patch_inner(path, patch, reverse, cached) {
@@ -280,6 +282,7 @@ pub(crate) fn apply_patch_recorded(
     let _ = discards::record_post_fingerprints(worktree, &id);
     let entry = JournalEntry {
         saved_discard_id: Some(id),
+        touched_files: undo::apply::fingerprints(path, &files),
         ..JournalEntry::new(OperationKind::DiscardHunk, &label, Vec::new())
     };
     undo::record(journals, path, entry, events);
