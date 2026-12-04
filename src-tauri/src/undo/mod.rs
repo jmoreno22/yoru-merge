@@ -1,4 +1,5 @@
 pub mod entry;
+pub mod observe;
 pub use entry::*;
 
 use std::collections::HashMap;

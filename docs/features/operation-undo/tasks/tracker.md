@@ -10,7 +10,7 @@
 | [T2](./t2-safety-chain.md) | Implement the ordered safety chain as a pure function | domain | Jhoan Moreno | M | T1 | todo |
 | [T3](./t3-discard-store-write.md) | Write saved discards all-or-nothing with the recoverable limits | infra | Jhoan Moreno | M | T1 | todo |
 | [T4](./t4-discard-store-read.md) | List, diff, restore, delete and expire saved discards | infra | Jhoan Moreno | M | T3 | todo |
-| [T5](./t5-repo-observation.md) | Observe the repository state the safety chain needs | infra | Jhoan Moreno | M | T1 | todo |
+| [T5](./t5-repo-observation.md) | Observe the repository state the safety chain needs | infra | Jhoan Moreno | M | T1 | done |
 | [T6](./t6-history-executors.md) | Undo and redo history operations by restoring ref positions | app | Jhoan Moreno | L | T1, T4 | todo |
 | [T7](./t7-ref-executors.md) | Undo and redo branch, tag and stash operations | app | Jhoan Moreno | M | T1 | todo |
 | [T8](./t8-undo-commands.md) | Expose undo, redo, summary and saved discard commands with the stack event | ports | Jhoan Moreno | M | T2, T4, T5, T6, T7 | todo |

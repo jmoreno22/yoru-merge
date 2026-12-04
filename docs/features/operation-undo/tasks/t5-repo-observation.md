@@ -7,7 +7,7 @@ acs: ["AC-03b", "AC-14", "AC-15", "AC-15c", "AC-16"]
 files_hint: ["src-tauri/src/undo/observe.rs"]
 owner: "Jhoan Moreno"
 estimate: "M"
-status: "todo"
+status: "done"
 ---
 
 # T5 — Observe the repository state the safety chain needs

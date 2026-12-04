@@ -55,15 +55,14 @@ fn head_sha(repo: &Repository) -> String {
         .unwrap_or_default()
 }
 
-/// Read the current repository state. Shared with `sequencer.rs`, which needs
-/// to know whether an operation is still running after `--continue`.
-pub(crate) fn read_repo_state(path: &str) -> Result<RepoStateInfo, String> {
-    let repo = Repository::open(path).map_err(|e| e.message().to_string())?;
-    let dir = git_dir(&repo);
+/// Operation stopped in the git dir, with the rebase step counters when it is
+/// a rebase. Shared with `undo::observe`.
+pub(crate) fn detect_state(repo: &Repository) -> (RepoState, Option<u32>, Option<u32>) {
+    let dir = git_dir(repo);
     let rebase_merge = dir.join("rebase-merge");
     let rebase_apply = dir.join("rebase-apply");
 
-    let (state, rebase_step, rebase_total) = if rebase_merge.is_dir() {
+    if rebase_merge.is_dir() {
         (
             RepoState::Rebasing,
             read_count(&rebase_merge.join("msgnum")),
@@ -85,7 +84,14 @@ pub(crate) fn read_repo_state(path: &str) -> Result<RepoStateInfo, String> {
         (RepoState::Bisecting, None, None)
     } else {
         (RepoState::Clean, None, None)
-    };
+    }
+}
+
+/// Read the current repository state. Shared with `sequencer.rs`, which needs
+/// to know whether an operation is still running after `--continue`.
+pub(crate) fn read_repo_state(path: &str) -> Result<RepoStateInfo, String> {
+    let repo = Repository::open(path).map_err(|e| e.message().to_string())?;
+    let (state, rebase_step, rebase_total) = detect_state(&repo);
 
     // Only an operation in progress reads this list; conflicts outside one (a
     // `stash pop`) reach the UI through `git status` and `get_conflicts`, so
