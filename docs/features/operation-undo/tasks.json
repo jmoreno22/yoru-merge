@@ -1,0 +1,390 @@
+{
+  "slug": "operation-undo",
+  "tasks": [
+    {
+      "id": "T1",
+      "title": "Add the undo journal module and the shared undo models",
+      "layer": "domain",
+      "deps": [],
+      "acs": [
+        "AC-05",
+        "AC-06",
+        "AC-13"
+      ],
+      "dod": "Pure Rust tests show one journal per working-tree path, a 50-entry depth that drops the oldest, a redo half cleared by every push, and an entry removable by its saved discard id.",
+      "files_hint": [
+        "src-tauri/src/undo/mod.rs",
+        "src-tauri/src/undo/entry.rs",
+        "src-tauri/src/models/undo.rs",
+        "src-tauri/src/models/mod.rs",
+        "src-tauri/src/lib.rs"
+      ]
+    },
+    {
+      "id": "T2",
+      "title": "Implement the ordered safety chain as a pure function",
+      "layer": "domain",
+      "deps": [
+        "T1"
+      ],
+      "acs": [
+        "AC-03b",
+        "AC-04",
+        "AC-05b",
+        "AC-10",
+        "AC-14",
+        "AC-15",
+        "AC-15c",
+        "AC-16"
+      ],
+      "dod": "One pure test per refusal rule over `checks.rs` returns the expected `Refusal` (or Proceed) from a constructed entry + observation, and the first refusal in chain order wins.",
+      "files_hint": [
+        "src-tauri/src/undo/checks.rs",
+        "src-tauri/src/undo/mod.rs"
+      ]
+    },
+    {
+      "id": "T3",
+      "title": "Write saved discards all-or-nothing with the recoverable limits",
+      "layer": "infra",
+      "deps": [
+        "T1"
+      ],
+      "acs": [
+        "AC-08",
+        "AC-09"
+      ],
+      "dod": "Tests against a temporary repository show a complete folder + manifest written before any discard, nothing left behind on an injected copy failure, and `preview` naming files over 50 MB and beyond the 500 MB total.",
+      "files_hint": [
+        "src-tauri/src/undo/discards.rs",
+        "src-tauri/src/commands/git.rs"
+      ]
+    },
+    {
+      "id": "T4",
+      "title": "List, diff, restore, delete and expire saved discards",
+      "layer": "infra",
+      "deps": [
+        "T3"
+      ],
+      "acs": [
+        "AC-10",
+        "AC-11",
+        "AC-12",
+        "AC-13"
+      ],
+      "dod": "Tests show restore writes byte-identical files only when every post-discard fingerprint still matches, delete and expiry leave no file under the store, and expiry with a moved clock removes only discards older than 7 days.",
+      "files_hint": [
+        "src-tauri/src/undo/discards.rs"
+      ]
+    },
+    {
+      "id": "T5",
+      "title": "Observe the repository state the safety chain needs",
+      "layer": "infra",
+      "deps": [
+        "T1"
+      ],
+      "acs": [
+        "AC-03b",
+        "AC-14",
+        "AC-15",
+        "AC-15c",
+        "AC-16"
+      ],
+      "dod": "Integration tests on temporary repositories fill the `Observation` correctly for a stopped and a paused operation, moved refs, a different checked-out branch, published commits, unique commits and keep-mode overlapping files.",
+      "files_hint": [
+        "src-tauri/src/undo/observe.rs"
+      ]
+    },
+    {
+      "id": "T6",
+      "title": "Undo and redo history operations by restoring ref positions",
+      "layer": "app",
+      "deps": [
+        "T1",
+        "T4"
+      ],
+      "acs": [
+        "AC-01",
+        "AC-02",
+        "AC-02b",
+        "AC-15b",
+        "AC-17"
+      ],
+      "dod": "Integration tests show commit/amend/soft/mixed reset undo and redo in `--soft`, hard reset/rebase/merge/cherry-pick/revert in `--keep` with the hard reset's saved discard restored, later uncommitted changes preserved, and a failed step leaving the repository as before.",
+      "files_hint": [
+        "src-tauri/src/undo/apply.rs"
+      ]
+    },
+    {
+      "id": "T7",
+      "title": "Undo and redo branch, tag and stash operations",
+      "layer": "app",
+      "deps": [
+        "T1"
+      ],
+      "acs": [
+        "AC-03",
+        "AC-04",
+        "AC-17"
+      ],
+      "dod": "Integration tests show branch create/delete/rename, tag delete and stash drop/pop undone and redone with compare-and-swap ref updates, a stash restored by commit even after its position changed, and a pop's file restore compensated on failure.",
+      "files_hint": [
+        "src-tauri/src/undo/apply.rs"
+      ]
+    },
+    {
+      "id": "T8",
+      "title": "Expose undo, redo, summary and saved discard commands with the stack event",
+      "layer": "ports",
+      "deps": [
+        "T2",
+        "T4",
+        "T5",
+        "T6",
+        "T7"
+      ],
+      "acs": [
+        "AC-05",
+        "AC-05b",
+        "AC-06",
+        "AC-11",
+        "AC-13",
+        "AC-17"
+      ],
+      "dod": "Command tests show `undo`/`redo` taking the lock, running observe → chain → executor, moving entries between halves and emitting `undo-stack-changed`; restore and delete drop the matching entry; empty sides return `nothing_to_undo` / `nothing_to_redo`.",
+      "files_hint": [
+        "src-tauri/src/commands/undo.rs",
+        "src-tauri/src/commands/mod.rs",
+        "src-tauri/src/lib.rs",
+        "src-tauri/src/undo/mod.rs"
+      ]
+    },
+    {
+      "id": "T9",
+      "title": "Record commit, amend, reset, rebase, merge, cherry-pick and revert",
+      "layer": "ports",
+      "deps": [
+        "T8",
+        "T3"
+      ],
+      "acs": [
+        "AC-01",
+        "AC-02",
+        "AC-02b",
+        "AC-16"
+      ],
+      "dod": "Command tests show each history command pushing one entry on success and none on failure, a hard reset over changes keeping a saved discard first, and a conflicted stop creating a pending entry that continue finalises and abort drops.",
+      "files_hint": [
+        "src-tauri/src/commands/staging.rs",
+        "src-tauri/src/commands/advanced.rs",
+        "src-tauri/src/commands/merge.rs",
+        "src-tauri/src/commands/sequencer.rs"
+      ]
+    },
+    {
+      "id": "T10",
+      "title": "Record branch, tag and stash operations",
+      "layer": "ports",
+      "deps": [
+        "T8"
+      ],
+      "acs": [
+        "AC-03",
+        "AC-04"
+      ],
+      "dod": "Command tests show branch create (with or without checkout, one entry), delete, rename, tag delete, stash drop and a clean pop each pushing one entry, and a pop stopped on conflicts pushing none.",
+      "files_hint": [
+        "src-tauri/src/commands/branch_ops.rs",
+        "src-tauri/src/commands/tags.rs",
+        "src-tauri/src/commands/stash.rs"
+      ]
+    },
+    {
+      "id": "T11",
+      "title": "Keep a saved discard before every discard and forced checkout, and expire on open",
+      "layer": "ports",
+      "deps": [
+        "T8",
+        "T3"
+      ],
+      "acs": [
+        "AC-02b",
+        "AC-07",
+        "AC-08",
+        "AC-12"
+      ],
+      "dod": "Command tests show file / all / hunk / lines discards and a forced checkout writing a complete saved discard before git runs (discards recorded, checkout not), a copy failure discarding nothing, and `open_repo` removing expired discards.",
+      "files_hint": [
+        "src-tauri/src/commands/staging.rs",
+        "src-tauri/src/commands/hunks.rs",
+        "src-tauri/src/commands/branches.rs",
+        "src-tauri/src/commands/repo.rs"
+      ]
+    },
+    {
+      "id": "T12",
+      "title": "Mirror the undo models in TS and route the stack event into RepoState",
+      "layer": "wiring",
+      "deps": [
+        "T1"
+      ],
+      "acs": [
+        "AC-06",
+        "AC-18"
+      ],
+      "dod": "Pure TS tests show `undo-stack-changed` updating only the matching tab's labels, `undo_summary` read on open/activate, and the TS models parsing every contract example.",
+      "files_hint": [
+        "src/app/core/models/undo.model.ts",
+        "src/app/core/services/tauri-git.service.ts",
+        "src/app/core/services/workspace.store.ts",
+        "src/app/core/services/current-repo.service.ts",
+        "src/testing/tauri-git-stub.ts"
+      ]
+    },
+    {
+      "id": "T13",
+      "title": "Add undo-ops and map every outcome to a toast or refusal notice",
+      "layer": "app",
+      "deps": [
+        "T12"
+      ],
+      "acs": [
+        "AC-03",
+        "AC-03b",
+        "AC-04",
+        "AC-05b",
+        "AC-10",
+        "AC-14",
+        "AC-15",
+        "AC-16",
+        "AC-17"
+      ],
+      "dod": "Pure TS tests map every `UndoOutcome` / `Refusal` variant to the SCR-04 / SCR-06 message, level and action (Open Reflog, Open Stashes, Revert… only for one commit, Retry), with lists cut to 3 names + \"and N more\".",
+      "files_hint": [
+        "src/app/core/services/ops/undo-ops.ts",
+        "src/app/core/services/current-repo.service.ts"
+      ]
+    },
+    {
+      "id": "T14",
+      "title": "Wire the toast Undo action, palette entries and Ctrl+Z / Ctrl+Y",
+      "layer": "ui",
+      "deps": [
+        "T13"
+      ],
+      "acs": [
+        "AC-06",
+        "AC-18",
+        "AC-19"
+      ],
+      "dod": "Component tests show an undoable operation's result toast offering Undo for 10 s and replacing the previous one, palette entries naming the operation (or \"nothing to undo\"), and Ctrl+Z / Ctrl+Y ignored in text fields and dialogs while Ctrl+Shift+Z still toggles Zen mode.",
+      "files_hint": [
+        "src/app/core/services/ops/ops-runner.ts",
+        "src/app/features/command-palette/palette-commands.ts",
+        "src/app/shared/ui/keyboard-shortcuts.service.ts"
+      ]
+    },
+    {
+      "id": "T15",
+      "title": "Show recoverability in the discard, hard reset and forced checkout prompts",
+      "layer": "ui",
+      "deps": [
+        "T12"
+      ],
+      "acs": [
+        "AC-02b",
+        "AC-08",
+        "AC-09"
+      ],
+      "dod": "Component tests show each prompt calling `preview_discard` first, listing not-recoverable files with size and reason, disabling confirm while loading, closing with an error toast on a preview error, and the new copy about Recent discards.",
+      "files_hint": [
+        "src/app/features/working-changes/discard-confirm-modal.ts",
+        "src/app/features/working-changes/discard-confirm-modal.html",
+        "src/app/features/commit-list/commit-actions.service.ts",
+        "src/app/shared/components/sidebar/checkout-dirty-dialog.ts",
+        "src/app/shared/components/sidebar/checkout-dirty-dialog.html"
+      ]
+    },
+    {
+      "id": "T16",
+      "title": "Add the Recent discards group to the Stashes section",
+      "layer": "ui",
+      "deps": [
+        "T13"
+      ],
+      "acs": [
+        "AC-11",
+        "AC-12",
+        "AC-13"
+      ],
+      "dod": "Component tests show the group listing saved discards newest first with file count, operation word and relative date, hidden when empty, a muted error line on a list error, and Restore / Delete now… (danger confirm) removing the row.",
+      "files_hint": [
+        "src/app/shared/components/sidebar/refs-tree.ts",
+        "src/app/shared/components/sidebar/refs-menus.ts",
+        "src/app/shared/components/sidebar/refs-actions.service.ts"
+      ]
+    },
+    {
+      "id": "T17",
+      "title": "Show a saved discard's diff with a Restore button",
+      "layer": "ui",
+      "deps": [
+        "T13"
+      ],
+      "acs": [
+        "AC-11"
+      ],
+      "dod": "Component tests show Show diff opening the diff viewer with the header \"Saved discard · <date>\" and a Restore button, an info toast for an empty diff and an error toast on a diff error.",
+      "files_hint": [
+        "src/app/core/services/workspace.store.ts",
+        "src/app/shared/ui/yoru-diff-source.ts",
+        "src/app/shared/ui/yoru-diff-source.html",
+        "src/app/core/services/ops/repo-ops.ts"
+      ]
+    },
+    {
+      "id": "T18",
+      "title": "Run the restore-fidelity and refusal matrix end to end",
+      "layer": "tests",
+      "deps": [
+        "T9",
+        "T10",
+        "T11"
+      ],
+      "acs": [
+        "AC-02b",
+        "AC-05",
+        "AC-07"
+      ],
+      "dod": "An integration suite over temporary repositories passes the spec §6 fidelity matrix (tracked, untracked, binary, hunk, line, all; `core.autocrlf` true and false; executable bit) and, per refusal rule, compares every ref and fingerprint before and after the refused attempt.",
+      "files_hint": [
+        "src-tauri/src/undo/matrix_tests.rs",
+        "src-tauri/src/undo/mod.rs"
+      ]
+    },
+    {
+      "id": "T19",
+      "title": "Document undo, the shortcuts and the release latency checks",
+      "layer": "docs",
+      "deps": [
+        "T14",
+        "T15",
+        "T16",
+        "T17",
+        "T18"
+      ],
+      "acs": [
+        "AC-19"
+      ],
+      "dod": "README lists Ctrl+Z / Ctrl+Y, ARCHITECTURE.md describes the `undo/` module and the event, CHANGELOG has an Unreleased entry, and a new \"Release checklist\" section in CONTRIBUTING.md names the spec §6 latency and discard-overhead measurements.",
+      "files_hint": [
+        "README.md",
+        "ARCHITECTURE.md",
+        "CHANGELOG.md",
+        "CONTRIBUTING.md"
+      ]
+    }
+  ]
+}
