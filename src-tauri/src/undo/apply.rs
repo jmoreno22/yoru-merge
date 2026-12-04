@@ -7,6 +7,7 @@
 
 use std::path::Path;
 
+use super::discards;
 use super::entry::{FileContent, JournalEntry, OperationKind, RefPosition};
 use crate::commands::git::{
     validate_message, validate_pathspec, validate_ref, validate_remote_name, validate_repo_path,
@@ -17,6 +18,8 @@ use crate::commands::git::{
 pub fn undo_entry(repo_path: &str, entry: &JournalEntry) -> Result<(), String> {
     validate_repo_path(repo_path)?;
     match entry.kind {
+        OperationKind::ResetHard => undo_hard_reset(repo_path, entry),
+        kind if is_history(kind) => reset_head(repo_path, entry, false),
         OperationKind::BranchCreate => delete_ref(repo_path, one_ref(entry)?, true),
         OperationKind::BranchDelete => restore_branch(repo_path, entry),
         OperationKind::BranchRename => rename_branch(repo_path, one_pair(entry)?, true),
@@ -32,6 +35,7 @@ pub fn undo_entry(repo_path: &str, entry: &JournalEntry) -> Result<(), String> {
 pub fn redo_entry(repo_path: &str, entry: &JournalEntry) -> Result<(), String> {
     validate_repo_path(repo_path)?;
     match entry.kind {
+        kind if is_history(kind) => reset_head(repo_path, entry, true),
         OperationKind::BranchCreate => create_ref(repo_path, one_ref(entry)?),
         OperationKind::BranchDelete => delete_ref(repo_path, one_ref(entry)?, false),
         OperationKind::BranchRename => rename_branch(repo_path, one_pair(entry)?, false),
@@ -76,6 +80,85 @@ fn stash_commit(entry: &JournalEntry) -> Result<&str, String> {
         .as_ref()
         .map(|s| s.commit.as_str())
         .ok_or_else(|| "the journal entry records no stash".to_owned())
+}
+
+// --- history --------------------------------------------------------------
+
+fn is_history(kind: OperationKind) -> bool {
+    use OperationKind::*;
+    matches!(
+        kind,
+        Commit
+            | Amend
+            | ResetSoft
+            | ResetMixed
+            | ResetHard
+            | Rebase
+            | InteractiveRebase
+            | Merge
+            | CherryPick
+            | Revert
+    )
+}
+
+/// `--soft` where the operation only moved the branch, `--keep` where it also
+/// rewrote the working tree (ADR-0002 rules table).
+fn reset_mode(kind: OperationKind) -> &'static str {
+    use OperationKind::*;
+    match kind {
+        Commit | Amend | ResetSoft | ResetMixed => "--soft",
+        _ => "--keep",
+    }
+}
+
+/// Moves the checked-out branch from one recorded side to the other; redo
+/// points it at the existing commits, so nothing is re-committed and no hook runs.
+fn reset_head(repo: &str, entry: &JournalEntry, forward: bool) -> Result<(), String> {
+    let position = one_ref(entry)?;
+    let (from, to) = match (&position.before, &position.after) {
+        (Some(before), Some(after)) if forward => (before, after),
+        (Some(before), Some(after)) => (after, before),
+        _ => return Err("the entry must record the branch before and after".into()),
+    };
+    validate_sha(to)?;
+    let branch = short_branch(&position.name)?;
+    if entry.head_branch.as_deref().is_some_and(|b| b != branch) {
+        return Err("the entry records a different checked-out branch".into());
+    }
+    let head = GitCmd::in_repo(repo)
+        .args(["symbolic-ref", "--quiet", "HEAD"])
+        .run()
+        .map_err(|_| "HEAD is detached".to_owned())?;
+    if head.trim() != position.name {
+        return Err(format!("{branch} is not the checked-out branch"));
+    }
+    if resolve(repo, &position.name).as_deref() != Some(from.as_str()) {
+        return Err(format!("{branch} is no longer where the operation left it"));
+    }
+    GitCmd::in_repo(repo)
+        .args(["reset", reset_mode(entry.kind), to.as_str()])
+        .run()
+        .map(drop)
+}
+
+/// The saved discard is checked before the reset because `reset --keep` may
+/// rewrite a file it holds; only changes made after the discard should refuse.
+fn undo_hard_reset(repo: &str, entry: &JournalEntry) -> Result<(), String> {
+    let Some(id) = entry.saved_discard_id.as_deref() else {
+        return reset_head(repo, entry, false);
+    };
+    let worktree = Path::new(repo);
+    let changed = discards::changed_since_discard(worktree, id)?;
+    if !changed.is_empty() {
+        return Err(format!("changed since the discard: {}", changed.join(", ")));
+    }
+    reset_head(repo, entry, false)?;
+    discards::write_back(worktree, id)
+        .map(drop)
+        .map_err(|e| match reset_head(repo, entry, true) {
+            Ok(()) => e,
+            Err(rollback) => format!("{e}; moving the branch back failed: {rollback}"),
+        })
 }
 
 // --- refs -----------------------------------------------------------------
@@ -341,6 +424,8 @@ mod tests {
     use crate::commands::history::testutil::{
         commit_file, git, git_ok, init_remote_and_clone, init_repo, write_file,
     };
+    use crate::models::undo::{DiscardOperation, DiscardTarget};
+    use crate::undo::discards::{record_post_fingerprints, write_saved_discard};
     use crate::undo::entry::{FileContent, RefPosition};
     use std::path::Path;
 
@@ -730,5 +815,571 @@ mod tests {
             "the stored entry must be dropped"
         );
         assert_eq!(git_ok(&path, &["status", "--porcelain"]), status_before);
+    }
+
+    // --- history --------------------------------------------------------
+
+    fn tip(path: &str, branch: &str) -> String {
+        git_ok(path, &["rev-parse", &format!("refs/heads/{branch}")])
+    }
+
+    fn checked_out(path: &str) -> String {
+        git_ok(path, &["symbolic-ref", "--short", "HEAD"])
+    }
+
+    fn staged(path: &str) -> Vec<String> {
+        git_ok(path, &["diff", "--cached", "--name-only"])
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn unstaged(path: &str) -> Vec<String> {
+        git_ok(path, &["diff", "--name-only"])
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn bytes(path: &str, name: &str) -> Option<Vec<u8>> {
+        std::fs::read(Path::new(path).join(name)).ok()
+    }
+
+    /// The entry the recording keeps for an operation that moved the checked-out `branch`.
+    fn history(
+        kind: OperationKind,
+        label: &str,
+        branch: &str,
+        before: &str,
+        after: &str,
+    ) -> JournalEntry {
+        JournalEntry::new(
+            kind,
+            label,
+            vec![moved(
+                &format!("refs/heads/{branch}"),
+                Some(before),
+                Some(after),
+            )],
+        )
+        .with_head_branch(branch)
+    }
+
+    /// An unstaged edit plus an untracked file, both on paths no fixture commit touches.
+    fn edit_later(path: &str) {
+        write_file(path, "a.txt", "later\n");
+        write_file(path, "note.txt", "note\n");
+    }
+
+    fn assert_later_edits_kept(path: &str) {
+        assert_eq!(read(path, "a.txt").as_deref(), Some("later\n"));
+        assert_eq!(read(path, "note.txt").as_deref(), Some("note\n"));
+    }
+
+    fn head_and_new_commit(path: &str, name: &str, message: &str) -> (String, String) {
+        let before = git_ok(path, &["rev-parse", "HEAD"]);
+        commit_file(path, name, &format!("{name}\n"), message);
+        (before, git_ok(path, &["rev-parse", "HEAD"]))
+    }
+
+    /// `main` committed `b.txt`, then `a.txt` was edited and `c.txt` staged.
+    fn committed() -> (tempfile::TempDir, String, String, String, JournalEntry) {
+        let (dir, path) = init_repo();
+        let (before, after) = head_and_new_commit(&path, "b.txt", "add b");
+        let entry = history(
+            OperationKind::Commit,
+            "Commit \"add b\"",
+            "main",
+            &before,
+            &after,
+        );
+        write_file(&path, "a.txt", "later\n");
+        write_file(&path, "c.txt", "c\n");
+        git_ok(&path, &["add", "--", "c.txt"]);
+        (dir, path, before, after, entry)
+    }
+
+    #[test]
+    fn undoing_a_commit_moves_the_branch_back_restages_its_changes_and_keeps_later_edits() {
+        let (_dir, path, before, _after, entry) = committed();
+
+        undo_ok(&path, &entry);
+
+        assert_eq!(tip(&path, "main"), before);
+        assert_eq!(checked_out(&path), "main");
+        assert_eq!(staged(&path), ["b.txt", "c.txt"]);
+        assert_eq!(read(&path, "b.txt").as_deref(), Some("b.txt\n"));
+        assert_eq!(read(&path, "a.txt").as_deref(), Some("later\n"));
+        assert_eq!(unstaged(&path), ["a.txt"]);
+    }
+
+    #[test]
+    fn redoing_a_commit_restores_the_same_commit_and_keeps_later_edits() {
+        let (_dir, path, _before, after, entry) = committed();
+        undo_ok(&path, &entry);
+
+        redo_ok(&path, &entry);
+
+        assert_eq!(tip(&path, "main"), after);
+        assert_eq!(staged(&path), ["c.txt"]);
+        assert_eq!(read(&path, "a.txt").as_deref(), Some("later\n"));
+    }
+
+    /// Hooks that record having run and reject the commit.
+    fn install_failing_hooks(path: &str) -> std::path::PathBuf {
+        let hooks = Path::new(path).join(".git").join("hooks");
+        std::fs::create_dir_all(&hooks).expect("hooks dir");
+        for name in ["pre-commit", "commit-msg"] {
+            let hook = hooks.join(name);
+            std::fs::write(&hook, "#!/bin/sh\necho ran >> .git/hook-ran\nexit 1\n")
+                .expect("write hook");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
+                    .expect("chmod hook");
+            }
+        }
+        Path::new(path).join(".git").join("hook-ran")
+    }
+
+    #[test]
+    fn redoing_a_commit_runs_no_hook_so_a_rejecting_hook_does_not_block_it() {
+        let (_dir, path, _before, after, entry) = committed();
+        undo_ok(&path, &entry);
+        let marker = install_failing_hooks(&path);
+        let probe = git(&path, &["commit", "--allow-empty", "-m", "probe"]);
+        assert!(
+            !probe.status.success(),
+            "the hooks must reject a real commit"
+        );
+        assert!(marker.exists(), "the hooks must be live");
+        std::fs::remove_file(&marker).expect("reset hook marker");
+
+        redo_ok(&path, &entry);
+
+        assert_eq!(tip(&path, "main"), after);
+        assert!(!marker.exists(), "redo ran a hook");
+    }
+
+    #[test]
+    fn undoing_an_amend_returns_to_the_original_commit_with_the_amended_changes_staged() {
+        let (_dir, path) = init_repo();
+        commit_file(&path, "b.txt", "b\n", "add b");
+        let before = git_ok(&path, &["rev-parse", "HEAD"]);
+        write_file(&path, "c.txt", "c\n");
+        git_ok(&path, &["add", "--", "c.txt"]);
+        git_ok(&path, &["commit", "--amend", "-m", "add b and c"]);
+        let after = git_ok(&path, &["rev-parse", "HEAD"]);
+        let entry = history(OperationKind::Amend, "Amend", "main", &before, &after);
+        write_file(&path, "a.txt", "later\n");
+
+        undo_ok(&path, &entry);
+
+        assert_eq!(tip(&path, "main"), before);
+        assert_eq!(staged(&path), ["c.txt"]);
+        assert_eq!(read(&path, "a.txt").as_deref(), Some("later\n"));
+
+        redo_ok(&path, &entry);
+
+        assert_eq!(tip(&path, "main"), after);
+        assert_eq!(staged(&path), Vec::<String>::new());
+        assert_eq!(read(&path, "a.txt").as_deref(), Some("later\n"));
+    }
+
+    #[test]
+    fn undoing_and_redoing_a_soft_reset_moves_the_branch_and_keeps_the_index() {
+        let (_dir, path) = init_repo();
+        let (_, before) = head_and_new_commit(&path, "b.txt", "add b");
+        git_ok(&path, &["reset", "--soft", "HEAD~1"]);
+        let after = git_ok(&path, &["rev-parse", "HEAD"]);
+        let entry = history(OperationKind::ResetSoft, "Reset", "main", &before, &after);
+        edit_later(&path);
+
+        undo_ok(&path, &entry);
+
+        assert_eq!(tip(&path, "main"), before);
+        assert_eq!(staged(&path), Vec::<String>::new());
+        assert_later_edits_kept(&path);
+
+        redo_ok(&path, &entry);
+
+        assert_eq!(tip(&path, "main"), after);
+        assert_eq!(staged(&path), ["b.txt"]);
+        assert_later_edits_kept(&path);
+    }
+
+    #[test]
+    fn undoing_and_redoing_a_mixed_reset_moves_the_branch_without_touching_files() {
+        let (_dir, path) = init_repo();
+        let (_, before) = head_and_new_commit(&path, "b.txt", "add b");
+        git_ok(&path, &["reset", "--mixed", "HEAD~1"]);
+        let after = git_ok(&path, &["rev-parse", "HEAD"]);
+        let entry = history(OperationKind::ResetMixed, "Reset", "main", &before, &after);
+        edit_later(&path);
+
+        undo_ok(&path, &entry);
+
+        assert_eq!(tip(&path, "main"), before);
+        assert_eq!(read(&path, "b.txt").as_deref(), Some("b.txt\n"));
+        assert_later_edits_kept(&path);
+
+        redo_ok(&path, &entry);
+
+        assert_eq!(tip(&path, "main"), after);
+        assert_eq!(read(&path, "b.txt").as_deref(), Some("b.txt\n"));
+        assert_later_edits_kept(&path);
+    }
+
+    /// `main` committed `committed`, `dirty` was written over `a.txt`, kept as a
+    /// saved discard, then `reset --hard HEAD~1` ran.
+    fn hard_reset(
+        committed: &str,
+        dirty: &[u8],
+    ) -> (tempfile::TempDir, String, String, String, JournalEntry) {
+        let (dir, path) = init_repo();
+        commit_file(&path, committed, "second\n", "second");
+        let before = git_ok(&path, &["rev-parse", "HEAD"]);
+        std::fs::write(Path::new(&path).join("a.txt"), dirty).expect("dirty a.txt");
+        let worktree = Path::new(&path);
+        let id = write_saved_discard(
+            worktree,
+            DiscardOperation::HardReset,
+            &DiscardTarget::TrackedChanges,
+            chrono::Utc::now(),
+        )
+        .expect("save the discard");
+        git_ok(&path, &["reset", "--hard", "HEAD~1"]);
+        let after = git_ok(&path, &["rev-parse", "HEAD"]);
+        record_post_fingerprints(worktree, &id).expect("post fingerprints");
+        let entry = JournalEntry {
+            saved_discard_id: Some(id),
+            ..history(OperationKind::ResetHard, "Reset", "main", &before, &after)
+        };
+        (dir, path, before, after, entry)
+    }
+
+    const DIRTY: &[u8] = b"dirty\r\nno trailing newline";
+
+    #[test]
+    fn undoing_a_hard_reset_moves_the_branch_back_and_returns_the_discarded_bytes_unstaged() {
+        let (_dir, path, before, _after, entry) = hard_reset("b.txt", DIRTY);
+        write_file(&path, "note.txt", "note\n");
+
+        undo_ok(&path, &entry);
+
+        assert_eq!(tip(&path, "main"), before);
+        assert_eq!(read(&path, "b.txt").as_deref(), Some("second\n"));
+        assert_eq!(bytes(&path, "a.txt").as_deref(), Some(DIRTY));
+        assert_eq!(staged(&path), Vec::<String>::new());
+        assert_eq!(unstaged(&path), ["a.txt"]);
+        assert_eq!(read(&path, "note.txt").as_deref(), Some("note\n"));
+    }
+
+    #[test]
+    fn undoing_a_hard_reset_returns_the_discarded_bytes_of_a_file_the_reset_also_moved() {
+        let (_dir, path, before, _after, entry) = hard_reset("a.txt", DIRTY);
+        assert_eq!(read(&path, "a.txt").as_deref(), Some("v1\n"));
+
+        undo_ok(&path, &entry);
+
+        assert_eq!(tip(&path, "main"), before);
+        assert_eq!(bytes(&path, "a.txt").as_deref(), Some(DIRTY));
+        assert_eq!(staged(&path), Vec::<String>::new());
+        assert_eq!(unstaged(&path), ["a.txt"]);
+    }
+
+    #[test]
+    fn redoing_a_hard_reset_moves_the_branch_to_the_same_after_commit() {
+        let (_dir, path, _before, after, entry) = hard_reset("b.txt", DIRTY);
+        undo_ok(&path, &entry);
+
+        redo_ok(&path, &entry);
+
+        assert_eq!(tip(&path, "main"), after);
+        assert_eq!(read(&path, "b.txt"), None);
+    }
+
+    #[test]
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn a_hard_reset_undo_whose_restore_fails_puts_the_branch_back_and_fails() {
+        let (_dir, path, _before, after, entry) = hard_reset("b.txt", DIRTY);
+        let status_before = git_ok(&path, &["status", "--porcelain"]);
+        let locked = Path::new(&path).join("a.txt");
+        let mut perms = std::fs::metadata(&locked)
+            .expect("stat a.txt")
+            .permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&locked, perms.clone()).expect("lock a.txt");
+
+        let result = undo_entry(&path, &entry);
+
+        perms.set_readonly(false);
+        std::fs::set_permissions(&locked, perms).expect("unlock a.txt");
+        let err = result.expect_err("the locked file must fail the undo");
+        assert!(
+            err.contains("a.txt"),
+            "the reason must name the file: {err}"
+        );
+        assert_eq!(tip(&path, "main"), after);
+        assert_eq!(checked_out(&path), "main");
+        assert_eq!(read(&path, "b.txt"), None);
+        assert_eq!(read(&path, "a.txt").as_deref(), Some("v1\n"));
+        assert_eq!(git_ok(&path, &["status", "--porcelain"]), status_before);
+    }
+
+    /// `feature` (`f.txt`) rebased onto a `main` that gained `m.txt`; `feature` is checked out.
+    fn rebased(interactive: bool) -> (tempfile::TempDir, String, String, String, JournalEntry) {
+        let (dir, path) = init_repo();
+        git_ok(&path, &["checkout", "-b", "feature"]);
+        commit_file(&path, "f.txt", "f1\n", "add f");
+        if interactive {
+            commit_file(&path, "f.txt", "f2\n", "fixup! add f");
+        }
+        let before = tip(&path, "feature");
+        git_ok(&path, &["checkout", "main"]);
+        commit_file(&path, "m.txt", "m\n", "add m");
+        git_ok(&path, &["checkout", "feature"]);
+        let kind = if interactive {
+            git_ok(
+                &path,
+                &[
+                    "-c",
+                    "sequence.editor=true",
+                    "rebase",
+                    "-i",
+                    "--autosquash",
+                    "main",
+                ],
+            );
+            OperationKind::InteractiveRebase
+        } else {
+            git_ok(&path, &["rebase", "main"]);
+            OperationKind::Rebase
+        };
+        let after = tip(&path, "feature");
+        let entry = history(kind, "Rebase feature onto main", "feature", &before, &after);
+        (dir, path, before, after, entry)
+    }
+
+    #[test]
+    fn undoing_and_redoing_a_rebase_is_one_step_that_keeps_later_edits() {
+        let (_dir, path, before, after, entry) = rebased(false);
+        edit_later(&path);
+
+        undo_ok(&path, &entry);
+
+        assert_eq!(tip(&path, "feature"), before);
+        assert_eq!(checked_out(&path), "feature");
+        assert_eq!(read(&path, "m.txt"), None);
+        assert_later_edits_kept(&path);
+
+        redo_ok(&path, &entry);
+
+        assert_eq!(tip(&path, "feature"), after);
+        assert_eq!(read(&path, "m.txt").as_deref(), Some("m\n"));
+        assert_later_edits_kept(&path);
+    }
+
+    #[test]
+    fn undoing_and_redoing_an_interactive_rebase_is_one_step_that_keeps_later_edits() {
+        let (_dir, path, before, after, entry) = rebased(true);
+        assert_eq!(
+            git_ok(&path, &["rev-list", "--count", "main..feature"]),
+            "1"
+        );
+        edit_later(&path);
+
+        undo_ok(&path, &entry);
+
+        assert_eq!(tip(&path, "feature"), before);
+        assert_eq!(
+            git_ok(&path, &["rev-list", "--count", "main..feature"]),
+            "2"
+        );
+        assert_eq!(read(&path, "m.txt"), None);
+        assert_later_edits_kept(&path);
+
+        redo_ok(&path, &entry);
+
+        assert_eq!(tip(&path, "feature"), after);
+        assert_later_edits_kept(&path);
+    }
+
+    /// `main` merged `topic` (`t.txt`); with `ff` `main` had not moved since `topic` forked.
+    fn merged(ff: bool) -> (tempfile::TempDir, String, String, String, JournalEntry) {
+        let (dir, path) = init_repo();
+        git_ok(&path, &["checkout", "-b", "topic"]);
+        commit_file(&path, "t.txt", "t\n", "add t");
+        git_ok(&path, &["checkout", "main"]);
+        if !ff {
+            commit_file(&path, "m.txt", "m\n", "add m");
+        }
+        let before = tip(&path, "main");
+        git_ok(&path, &["merge", "--no-edit", "topic"]);
+        let after = tip(&path, "main");
+        let entry = history(OperationKind::Merge, "Merge topic", "main", &before, &after);
+        (dir, path, before, after, entry)
+    }
+
+    #[test]
+    fn undoing_and_redoing_a_merge_is_one_step_that_keeps_later_edits() {
+        let (_dir, path, before, after, entry) = merged(false);
+        assert_eq!(
+            git_ok(&path, &["rev-list", "--count", "--merges", "-1", "main"]),
+            "1"
+        );
+        edit_later(&path);
+
+        undo_ok(&path, &entry);
+
+        assert_eq!(tip(&path, "main"), before);
+        assert_eq!(read(&path, "t.txt"), None);
+        assert_eq!(read(&path, "m.txt").as_deref(), Some("m\n"));
+        assert_later_edits_kept(&path);
+
+        redo_ok(&path, &entry);
+
+        assert_eq!(tip(&path, "main"), after);
+        assert_eq!(read(&path, "t.txt").as_deref(), Some("t\n"));
+        assert_later_edits_kept(&path);
+    }
+
+    #[test]
+    fn undoing_and_redoing_a_fast_forward_merge_is_one_step_that_keeps_later_edits() {
+        let (_dir, path, before, after, entry) = merged(true);
+        assert_eq!(
+            after,
+            tip(&path, "topic"),
+            "the merge must have fast-forwarded"
+        );
+        edit_later(&path);
+
+        undo_ok(&path, &entry);
+
+        assert_eq!(tip(&path, "main"), before);
+        assert_eq!(tip(&path, "topic"), after);
+        assert_eq!(read(&path, "t.txt"), None);
+        assert_later_edits_kept(&path);
+
+        redo_ok(&path, &entry);
+
+        assert_eq!(tip(&path, "main"), after);
+        assert_eq!(read(&path, "t.txt").as_deref(), Some("t\n"));
+        assert_later_edits_kept(&path);
+    }
+
+    #[test]
+    fn undoing_and_redoing_a_cherry_pick_is_one_step_that_keeps_later_edits() {
+        let (_dir, path) = init_repo();
+        git_ok(&path, &["checkout", "-b", "topic"]);
+        commit_file(&path, "t.txt", "t\n", "add t");
+        git_ok(&path, &["checkout", "main"]);
+        let before = tip(&path, "main");
+        git_ok(&path, &["cherry-pick", "topic"]);
+        let after = tip(&path, "main");
+        let entry = history(
+            OperationKind::CherryPick,
+            "Cherry-pick",
+            "main",
+            &before,
+            &after,
+        );
+        edit_later(&path);
+
+        undo_ok(&path, &entry);
+
+        assert_eq!(tip(&path, "main"), before);
+        assert_eq!(read(&path, "t.txt"), None);
+        assert_later_edits_kept(&path);
+
+        redo_ok(&path, &entry);
+
+        assert_eq!(tip(&path, "main"), after);
+        assert_eq!(read(&path, "t.txt").as_deref(), Some("t\n"));
+        assert_later_edits_kept(&path);
+    }
+
+    #[test]
+    fn undoing_and_redoing_a_revert_is_one_step_that_keeps_later_edits() {
+        let (_dir, path) = init_repo();
+        commit_file(&path, "b.txt", "b\n", "add b");
+        let before = tip(&path, "main");
+        git_ok(&path, &["revert", "--no-edit", "HEAD"]);
+        let after = tip(&path, "main");
+        let entry = history(OperationKind::Revert, "Revert", "main", &before, &after);
+        edit_later(&path);
+
+        undo_ok(&path, &entry);
+
+        assert_eq!(tip(&path, "main"), before);
+        assert_eq!(read(&path, "b.txt").as_deref(), Some("b\n"));
+        assert_later_edits_kept(&path);
+
+        redo_ok(&path, &entry);
+
+        assert_eq!(tip(&path, "main"), after);
+        assert_eq!(read(&path, "b.txt"), None);
+        assert_later_edits_kept(&path);
+    }
+
+    /// Takes the index lock another git process would hold.
+    fn lock_index(path: &str) -> std::path::PathBuf {
+        let lock = Path::new(path).join(".git").join("index.lock");
+        std::fs::write(&lock, b"").expect("take index.lock");
+        lock
+    }
+
+    #[test]
+    fn a_locked_index_fails_a_merge_undo_and_leaves_refs_and_files_unchanged() {
+        let (_dir, path, _before, after, entry) = merged(false);
+        edit_later(&path);
+        let status_before = git_ok(&path, &["status", "--porcelain"]);
+        let lock = lock_index(&path);
+
+        let result = undo_entry(&path, &entry);
+
+        std::fs::remove_file(&lock).expect("release index.lock");
+        let err = result.expect_err("the locked index must fail the undo");
+        assert!(
+            err.contains("index.lock"),
+            "the reason must name the lock: {err}"
+        );
+        assert_eq!(tip(&path, "main"), after);
+        assert_eq!(read(&path, "t.txt").as_deref(), Some("t\n"));
+        assert_later_edits_kept(&path);
+        assert_eq!(git_ok(&path, &["status", "--porcelain"]), status_before);
+    }
+
+    #[test]
+    fn a_locked_index_fails_a_hard_reset_undo_before_any_file_is_restored() {
+        let (_dir, path, _before, after, entry) = hard_reset("b.txt", DIRTY);
+        let lock = lock_index(&path);
+
+        let result = undo_entry(&path, &entry);
+
+        std::fs::remove_file(&lock).expect("release index.lock");
+        let err = result.expect_err("the locked index must fail the undo");
+        assert!(
+            err.contains("index.lock"),
+            "the reason must name the lock: {err}"
+        );
+        assert_eq!(tip(&path, "main"), after);
+        assert_eq!(read(&path, "a.txt").as_deref(), Some("v1\n"));
+        assert_eq!(read(&path, "b.txt"), None);
+    }
+
+    #[test]
+    fn a_locked_index_fails_a_merge_redo_and_leaves_refs_and_files_unchanged() {
+        let (_dir, path, before, _after, entry) = merged(false);
+        undo_ok(&path, &entry);
+        let lock = lock_index(&path);
+
+        let result = redo_entry(&path, &entry);
+
+        std::fs::remove_file(&lock).expect("release index.lock");
+        assert!(result.is_err(), "the locked index must fail the redo");
+        assert_eq!(tip(&path, "main"), before);
+        assert_eq!(read(&path, "t.txt"), None);
     }
 }

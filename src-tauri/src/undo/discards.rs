@@ -222,16 +222,33 @@ fn relative_headers(diff: &str, absolute: &[&str], rel: &str) -> String {
 /// Writes every kept file back, but only while each still has the content the discard left.
 /// A failed write puts the files already written back and returns the error.
 pub fn restore(worktree: &Path, id: &str) -> Result<RestoreOutcome, String> {
-    let folder = saved_folder(worktree, id)?;
-    let entries: Vec<ManifestFile> = read_manifest(&folder)?
-        .files
-        .into_iter()
-        .filter(|f| f.kept)
-        .collect();
+    let targets = restore_targets(worktree, id)?;
+    let changed = changed_targets(&targets);
+    if !changed.is_empty() {
+        return Ok(RestoreOutcome::Changed(changed));
+    }
+    write_targets(&targets).map(RestoreOutcome::Restored)
+}
 
-    // Validate everything before the first write.
-    let mut targets = Vec::with_capacity(entries.len());
-    for entry in &entries {
+/// The kept files that no longer hold what the discard left.
+pub(crate) fn changed_since_discard(worktree: &Path, id: &str) -> Result<Vec<String>, String> {
+    Ok(changed_targets(&restore_targets(worktree, id)?))
+}
+
+/// `restore` without its fingerprint check, for a caller that ran
+/// `changed_since_discard` before a step of its own that rewrites those files.
+pub(crate) fn write_back(worktree: &Path, id: &str) -> Result<Vec<String>, String> {
+    write_targets(&restore_targets(worktree, id)?)
+}
+
+type Target = (ManifestFile, PathBuf, PathBuf);
+
+/// Every kept file with its place in the tree and its copy, validated before the first write.
+fn restore_targets(worktree: &Path, id: &str) -> Result<Vec<Target>, String> {
+    let folder = saved_folder(worktree, id)?;
+    let entries = read_manifest(&folder)?.files.into_iter().filter(|f| f.kept);
+    let mut targets = Vec::new();
+    for entry in entries {
         let path = inside_worktree(worktree, &entry.path)?;
         resolves_inside(worktree, &path)?;
         let copy = folder.join(COPIES).join(&entry.path);
@@ -240,18 +257,20 @@ pub fn restore(worktree: &Path, id: &str) -> Result<RestoreOutcome, String> {
         }
         targets.push((entry, path, copy));
     }
+    Ok(targets)
+}
 
-    let changed: Vec<String> = targets
+fn changed_targets(targets: &[Target]) -> Vec<String> {
+    targets
         .iter()
         .filter(|(entry, path, _)| !still_as_discarded(entry, path))
         .map(|(entry, _, _)| entry.path.clone())
-        .collect();
-    if !changed.is_empty() {
-        return Ok(RestoreOutcome::Changed(changed));
-    }
+        .collect()
+}
 
+fn write_targets(targets: &[Target]) -> Result<Vec<String>, String> {
     let mut undo: Vec<(PathBuf, Backup)> = Vec::new();
-    for (entry, path, copy) in &targets {
+    for (entry, path, copy) in targets {
         let step = backup(path).and_then(|previous| {
             undo.push((path.clone(), previous));
             put_back(entry, path, copy).map_err(|e| e.to_string())
@@ -261,9 +280,7 @@ pub fn restore(worktree: &Path, id: &str) -> Result<RestoreOutcome, String> {
             return Err(format!("cannot restore {}: {message}", entry.path));
         }
     }
-    Ok(RestoreOutcome::Restored(
-        entries.into_iter().map(|f| f.path).collect(),
-    ))
+    Ok(targets.iter().map(|(f, _, _)| f.path.clone()).collect())
 }
 
 pub fn delete(worktree: &Path, id: &str) -> Result<(), String> {
