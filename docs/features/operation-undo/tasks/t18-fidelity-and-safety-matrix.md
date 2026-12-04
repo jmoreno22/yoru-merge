@@ -7,7 +7,7 @@ acs: ["AC-02b", "AC-05", "AC-07"]
 files_hint: ["src-tauri/src/undo/matrix_tests.rs", "src-tauri/src/undo/mod.rs"]
 owner: "Jhoan Moreno"
 estimate: "M"
-status: "todo"
+status: "done"
 ---
 
 # T18 — Run the restore-fidelity and refusal matrix end to end
