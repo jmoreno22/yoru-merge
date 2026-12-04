@@ -7,7 +7,7 @@ acs: ["AC-03", "AC-04"]
 files_hint: ["src-tauri/src/commands/branch_ops.rs", "src-tauri/src/commands/tags.rs", "src-tauri/src/commands/stash.rs"]
 owner: "Jhoan Moreno"
 estimate: "M"
-status: "todo"
+status: "done"
 ---
 
 # T10 — Record branch, tag and stash operations

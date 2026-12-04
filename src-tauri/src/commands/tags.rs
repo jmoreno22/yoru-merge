@@ -1,10 +1,14 @@
 //! Tag lifecycle. A tag with a message becomes an annotated tag object;
 //! without one it stays a lightweight ref.
 
+use tauri::{AppHandle, Manager};
+
+use super::branch_ops::resolve_rev;
 use super::git::{
     validate_message, validate_ref, validate_remote_name, validate_repo_path, validate_revision,
     GitCmd,
 };
+use crate::undo::{record, JournalEntry, OperationKind, RefPosition, StackEvents, UndoJournals};
 
 fn create_tag_inner(
     path: &str,
@@ -68,12 +72,14 @@ pub async fn create_tag(
 }
 
 #[tauri::command]
-pub async fn delete_tag(path: String, name: String) -> Result<(), String> {
+pub async fn delete_tag(app: AppHandle, path: String, name: String) -> Result<(), String> {
     validate_repo_path(&path)?;
     validate_ref(&name)?;
-    tauri::async_runtime::spawn_blocking(move || delete_tag_inner(&path, &name))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        delete_tag_recorded(&app.state::<UndoJournals>(), &app, &path, &name)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -94,6 +100,33 @@ pub async fn delete_remote_tag(path: String, remote: String, name: String) -> Re
     tauri::async_runtime::spawn_blocking(move || delete_remote_tag_inner(&path, &remote, &name))
         .await
         .map_err(|e| e.to_string())?
+}
+
+pub(crate) fn delete_tag_recorded(
+    journals: &UndoJournals,
+    events: &impl StackEvents,
+    path: &str,
+    name: &str,
+) -> Result<(), String> {
+    let refname = format!("refs/tags/{name}");
+    let object = resolve_rev(path, &refname);
+    let commit = resolve_rev(path, &format!("{refname}^{{commit}}"));
+    delete_tag_inner(path, name)?;
+    let mut entry = JournalEntry::new(
+        OperationKind::TagDelete,
+        &format!("Delete tag {name}"),
+        vec![RefPosition {
+            name: refname,
+            before: commit.clone(),
+            after: None,
+        }],
+    );
+    // A lightweight tag's object is the commit itself; only an annotated tag has one of its own.
+    if let Some(object) = object.filter(|o| Some(o) != commit.as_ref()) {
+        entry = entry.with_tag_object(&object);
+    }
+    record(journals, path, entry, events);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -166,5 +199,95 @@ mod tests {
         assert_eq!(tag_names(&repo), "versión-ñ");
         delete_tag_inner(&repo, "versión-ñ").unwrap();
         assert!(tag_names(&repo).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod recording_tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::commands::history::testutil::{git_ok, init_remote_and_clone, init_repo};
+    use crate::undo::{JournalEntry, OperationKind, RecordedEvents, RefPosition};
+
+    fn only_entry(journals: &UndoJournals, path: &str) -> JournalEntry {
+        assert_eq!(journals.with(Path::new(path), |j| j.len()), 1);
+        journals
+            .with(Path::new(path), |j| j.undo_top_mut().cloned())
+            .expect("the entry is on the undo half")
+    }
+
+    // AC-03
+    #[test]
+    fn deleting_an_annotated_tag_records_the_peeled_commit_and_the_tag_object() {
+        let (_dir, repo) = init_repo();
+        create_tag_inner(&repo, "v1", None, Some("release notes")).unwrap();
+        let commit = git_ok(&repo, &["rev-parse", "v1^{commit}"]);
+        let object = git_ok(&repo, &["rev-parse", "refs/tags/v1"]);
+        assert_ne!(commit, object, "the tag must be annotated");
+        let (journals, events) = (UndoJournals::default(), RecordedEvents::default());
+
+        delete_tag_recorded(&journals, &events, &repo, "v1").unwrap();
+
+        let entry = only_entry(&journals, &repo);
+        assert_eq!(entry.kind, OperationKind::TagDelete);
+        assert_eq!(entry.label, "Delete tag v1");
+        assert_eq!(
+            entry.refs,
+            [RefPosition {
+                name: "refs/tags/v1".into(),
+                before: Some(commit),
+                after: None,
+            }]
+        );
+        assert_eq!(entry.tag_object, Some(object));
+        let all = events.all();
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert_eq!(all[0].path, repo);
+        assert_eq!(all[0].undo_label.as_deref(), Some("Delete tag v1"));
+        assert_eq!(all[0].undo_kind, Some(OperationKind::TagDelete));
+    }
+
+    #[test]
+    fn deleting_a_lightweight_tag_records_no_tag_object() {
+        let (_dir, repo) = init_repo();
+        create_tag_inner(&repo, "light", None, None).unwrap();
+        let commit = git_ok(&repo, &["rev-parse", "HEAD"]);
+        let (journals, events) = (UndoJournals::default(), RecordedEvents::default());
+
+        delete_tag_recorded(&journals, &events, &repo, "light").unwrap();
+
+        let entry = only_entry(&journals, &repo);
+        assert_eq!(entry.label, "Delete tag light");
+        assert_eq!(entry.refs[0].before.as_deref(), Some(commit.as_str()));
+        assert_eq!(entry.tag_object, None);
+    }
+
+    #[test]
+    fn a_failed_tag_delete_records_nothing() {
+        let (_dir, repo) = init_repo();
+        let (journals, events) = (UndoJournals::default(), RecordedEvents::default());
+
+        let result = delete_tag_recorded(&journals, &events, &repo, "missing");
+
+        assert!(result.is_err());
+        assert_eq!(journals.with(Path::new(&repo), |j| j.len()), 0);
+        assert!(events.all().is_empty());
+    }
+
+    // Spec §3: delete-both records only the local half.
+    #[test]
+    fn deleting_a_tag_on_a_remote_records_nothing() {
+        let (_remote, _clone, repo) = init_remote_and_clone();
+        create_tag_inner(&repo, "v1", None, Some("first release")).unwrap();
+        push_tag_inner(&repo, "origin", "v1").unwrap();
+        let (journals, events) = (UndoJournals::default(), RecordedEvents::default());
+
+        delete_tag_recorded(&journals, &events, &repo, "v1").unwrap();
+        delete_remote_tag_inner(&repo, "origin", "v1").unwrap();
+
+        let entry = only_entry(&journals, &repo);
+        assert_eq!(entry.label, "Delete tag v1");
+        assert_eq!(events.all().len(), 1);
     }
 }

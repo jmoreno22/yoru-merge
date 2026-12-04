@@ -1,10 +1,19 @@
 //! Stash operations.
 
+use std::path::Path;
+
+use git2::{ObjectType, Oid};
+use tauri::{AppHandle, Manager};
+
 use super::git::{
     blocking, validate_message, validate_pathspec, validate_ref, validate_repo_path, GitCmd,
     NO_EXT_DIFF, NO_TEXTCONV,
 };
 use crate::models::StashEntry;
+use crate::undo::{
+    record, FileContent, FileFingerprint, JournalEntry, OperationKind, RefPosition, StackEvents,
+    UndoJournals,
+};
 
 fn stash_ref(index: u32) -> String {
     format!("stash@{{{index}}}")
@@ -116,6 +125,108 @@ fn stash_branch_inner(path: &str, index: u32, branch_name: &str) -> Result<(), S
         .map(|_| ())
 }
 
+/// The stash's commit and its subject as `stash list` shows it.
+fn stash_identity(path: &str, index: u32) -> Result<(String, String), String> {
+    let at = stash_ref(index);
+    let commit = GitCmd::in_repo(path)
+        .args(["rev-parse", "--verify", &at])
+        .run()?
+        .trim()
+        .to_owned();
+    let message = GitCmd::in_repo(path)
+        .args(["log", "-1", "--format=%s", &at])
+        .run()?
+        .trim()
+        .to_owned();
+    Ok((commit, message))
+}
+
+fn stash_entry(kind: OperationKind, verb: &str, commit: &str, message: &str) -> JournalEntry {
+    JournalEntry::new(
+        kind,
+        &format!("{verb} stash \"{message}\""),
+        vec![RefPosition {
+            name: "refs/stash".into(),
+            before: Some(commit.to_owned()),
+            after: None,
+        }],
+    )
+    .with_stash(commit, message)
+}
+
+pub(crate) fn stash_drop_recorded(
+    journals: &UndoJournals,
+    events: &impl StackEvents,
+    path: &str,
+    index: u32,
+) -> Result<(), String> {
+    validate_repo_path(path)?;
+    let (commit, message) = stash_identity(path, index)?;
+    stash_drop_inner(path, index)?;
+    let entry = stash_entry(OperationKind::StashDrop, "Drop", &commit, &message);
+    record(journals, path, entry, events);
+    Ok(())
+}
+
+/// Paths a stash would write, untracked ones included.
+fn stash_paths(path: &str, index: u32) -> Result<Vec<String>, String> {
+    let listed = GitCmd::in_repo(path)
+        .args([
+            "stash",
+            "show",
+            "--name-only",
+            "-z",
+            "--include-untracked",
+            &stash_ref(index),
+        ])
+        .run()?;
+    Ok(listed
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Only `pop = true` is recorded; a plain apply keeps the stash and changes nothing to undo.
+pub(crate) fn stash_apply_recorded(
+    journals: &UndoJournals,
+    events: &impl StackEvents,
+    path: &str,
+    index: u32,
+    pop: bool,
+) -> Result<(), String> {
+    if !pop {
+        return stash_apply_inner(path, index, false);
+    }
+    validate_repo_path(path)?;
+    let (commit, message) = stash_identity(path, index)?;
+    let paths = stash_paths(path, index)?;
+    let worktree = Path::new(path);
+    let before: Vec<FileContent> = paths
+        .iter()
+        .map(|p| FileContent {
+            path: p.clone(),
+            content: std::fs::read(worktree.join(p)).ok(),
+        })
+        .collect();
+    // A pop stopped on conflicts fails here, so it is never recorded.
+    stash_apply_inner(path, index, true)?;
+    let after = paths
+        .into_iter()
+        .map(|p| FileFingerprint {
+            oid: Oid::hash_file(ObjectType::Blob, worktree.join(&p))
+                .ok()
+                .map(|oid| oid.to_string()),
+            path: p,
+        })
+        .collect();
+    let mut entry =
+        stash_entry(OperationKind::StashPop, "Pop", &commit, &message).with_restore_files(before);
+    entry.touched_files = after;
+    record(journals, path, entry, events);
+    Ok(())
+}
+
 // ── Tauri commands ────────────────────────────────────────────────────────────
 
 /// Stash the work tree, optionally limited to `paths`.
@@ -147,14 +258,20 @@ pub async fn stash_list(path: String) -> Result<Vec<StashEntry>, String> {
 
 /// Apply (or pop) the stash at `index`.
 #[tauri::command]
-pub async fn stash_apply(path: String, index: u32, pop: bool) -> Result<(), String> {
-    blocking(move || stash_apply_inner(&path, index, pop)).await
+pub async fn stash_apply(
+    app: AppHandle,
+    path: String,
+    index: u32,
+    pop: bool,
+) -> Result<(), String> {
+    blocking(move || stash_apply_recorded(&app.state::<UndoJournals>(), &app, &path, index, pop))
+        .await
 }
 
 /// Delete the stash at `index` without applying it.
 #[tauri::command]
-pub async fn stash_drop(path: String, index: u32) -> Result<(), String> {
-    blocking(move || stash_drop_inner(&path, index)).await
+pub async fn stash_drop(app: AppHandle, path: String, index: u32) -> Result<(), String> {
+    blocking(move || stash_drop_recorded(&app.state::<UndoJournals>(), &app, &path, index)).await
 }
 
 /// Full diff of the stash at `index`.
@@ -320,5 +437,199 @@ mod tests {
         assert!(stash_save_inner("", None, false, false, &[]).is_err());
         assert!(stash_branch_inner(&path, 0, "--exec=calc").is_err());
         assert!(stash_save_inner(&path, None, false, false, &["../escape".to_string()]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod recording_tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::commands::git::test_support::{git_ok, init_repo, write_file};
+    use crate::undo::{
+        FileContent, FileFingerprint, JournalEntry, OperationKind, RecordedEvents, RefPosition,
+        StashRecord,
+    };
+
+    fn only_entry(journals: &UndoJournals, path: &str) -> JournalEntry {
+        assert_eq!(journals.with(Path::new(path), |j| j.len()), 1);
+        journals
+            .with(Path::new(path), |j| j.undo_top_mut().cloned())
+            .expect("the entry is on the undo half")
+    }
+
+    fn assert_nothing_recorded(journals: &UndoJournals, events: &RecordedEvents, path: &str) {
+        assert_eq!(journals.with(Path::new(path), |j| j.len()), 0);
+        assert!(events.all().is_empty(), "{:?}", events.all());
+    }
+
+    /// `(commit, subject)` of the stash at `index`; the subject is what the stash list shows.
+    fn stash_at(path: &str, index: u32) -> (String, String) {
+        let at = format!("stash@{{{index}}}");
+        (
+            git_ok(path, &["rev-parse", &at]),
+            git_ok(path, &["log", "-1", "--format=%s", &at]),
+        )
+    }
+
+    fn stashed_pair(path: &str) {
+        write_file(path, "a.txt", "first\n");
+        stash_save_inner(path, Some("first"), false, false, &[]).unwrap();
+        write_file(path, "a.txt", "second\n");
+        stash_save_inner(path, Some("second"), false, false, &[]).unwrap();
+    }
+
+    // AC-04
+    #[test]
+    fn dropping_a_stash_records_its_commit_and_message() {
+        let (_dir, path) = init_repo();
+        stashed_pair(&path);
+        let (commit, message) = stash_at(&path, 0);
+        let (journals, events) = (UndoJournals::default(), RecordedEvents::default());
+
+        stash_drop_recorded(&journals, &events, &path, 0).unwrap();
+
+        let entry = only_entry(&journals, &path);
+        assert_eq!(entry.kind, OperationKind::StashDrop);
+        assert_eq!(entry.label, format!("Drop stash \"{message}\""));
+        assert_eq!(
+            entry.refs,
+            [RefPosition {
+                name: "refs/stash".into(),
+                before: Some(commit.clone()),
+                after: None,
+            }]
+        );
+        assert_eq!(entry.stash, Some(StashRecord { commit, message }));
+        let all = events.all();
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert_eq!(all[0].undo_kind, Some(OperationKind::StashDrop));
+    }
+
+    #[test]
+    fn dropping_a_stash_below_the_top_records_that_stash_not_the_newest() {
+        let (_dir, path) = init_repo();
+        stashed_pair(&path);
+        let (commit, message) = stash_at(&path, 1);
+        let (journals, events) = (UndoJournals::default(), RecordedEvents::default());
+
+        stash_drop_recorded(&journals, &events, &path, 1).unwrap();
+
+        let entry = only_entry(&journals, &path);
+        assert_eq!(entry.stash, Some(StashRecord { commit, message }));
+    }
+
+    #[test]
+    fn a_failed_stash_drop_records_nothing() {
+        let (_dir, path) = init_repo();
+        let (journals, events) = (UndoJournals::default(), RecordedEvents::default());
+
+        let result = stash_drop_recorded(&journals, &events, &path, 3);
+
+        assert!(result.is_err());
+        assert_nothing_recorded(&journals, &events, &path);
+    }
+
+    // AC-04
+    #[test]
+    fn a_clean_pop_records_the_stash_the_pre_pop_content_and_the_post_pop_fingerprints() {
+        let (_dir, path) = init_repo();
+        write_file(&path, "a.txt", "a stashed\n");
+        write_file(&path, "new.txt", "n\n");
+        git_ok(
+            &path,
+            &["stash", "push", "--include-untracked", "-m", "wip"],
+        );
+        let (commit, message) = stash_at(&path, 0);
+        let (journals, events) = (UndoJournals::default(), RecordedEvents::default());
+
+        stash_apply_recorded(&journals, &events, &path, 0, true).unwrap();
+
+        let mut entry = only_entry(&journals, &path);
+        assert_eq!(entry.kind, OperationKind::StashPop);
+        assert_eq!(entry.label, format!("Pop stash \"{message}\""));
+        assert_eq!(
+            entry.refs,
+            [RefPosition {
+                name: "refs/stash".into(),
+                before: Some(commit.clone()),
+                after: None,
+            }]
+        );
+        assert_eq!(entry.stash, Some(StashRecord { commit, message }));
+        entry.restore_files.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(
+            entry.restore_files,
+            [
+                FileContent {
+                    path: "a.txt".into(),
+                    content: Some(b"v1\n".to_vec()),
+                },
+                FileContent {
+                    path: "new.txt".into(),
+                    content: None,
+                },
+            ]
+        );
+        entry.touched_files.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(
+            entry.touched_files,
+            [
+                FileFingerprint {
+                    path: "a.txt".into(),
+                    oid: Some(git_ok(&path, &["hash-object", "a.txt"])),
+                },
+                FileFingerprint {
+                    path: "new.txt".into(),
+                    oid: Some(git_ok(&path, &["hash-object", "new.txt"])),
+                },
+            ]
+        );
+        let all = events.all();
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert_eq!(all[0].undo_kind, Some(OperationKind::StashPop));
+    }
+
+    #[test]
+    fn a_pop_stopped_on_conflicts_records_nothing_and_keeps_the_stash() {
+        let (_dir, path) = init_repo();
+        write_file(&path, "a.txt", "stashed\n");
+        git_ok(&path, &["stash", "push", "-m", "wip"]);
+        write_file(&path, "a.txt", "committed meanwhile\n");
+        git_ok(&path, &["commit", "-am", "diverge"]);
+        let (journals, events) = (UndoJournals::default(), RecordedEvents::default());
+
+        let _ = stash_apply_recorded(&journals, &events, &path, 0, true);
+
+        assert!(
+            git_ok(&path, &["diff", "--name-only", "--diff-filter=U"]).contains("a.txt"),
+            "the pop must have stopped on a conflict"
+        );
+        assert_eq!(git_ok(&path, &["stash", "list"]).lines().count(), 1);
+        assert_nothing_recorded(&journals, &events, &path);
+    }
+
+    #[test]
+    fn a_failed_pop_records_nothing() {
+        let (_dir, path) = init_repo();
+        let (journals, events) = (UndoJournals::default(), RecordedEvents::default());
+
+        let result = stash_apply_recorded(&journals, &events, &path, 0, true);
+
+        assert!(result.is_err());
+        assert_nothing_recorded(&journals, &events, &path);
+    }
+
+    #[test]
+    fn a_plain_apply_records_nothing() {
+        let (_dir, path) = init_repo();
+        write_file(&path, "a.txt", "stashed\n");
+        stash_save_inner(&path, Some("keep"), false, false, &[]).unwrap();
+        let (journals, events) = (UndoJournals::default(), RecordedEvents::default());
+
+        stash_apply_recorded(&journals, &events, &path, 0, false).unwrap();
+
+        assert_eq!(git_ok(&path, &["stash", "list"]).lines().count(), 1);
+        assert_nothing_recorded(&journals, &events, &path);
     }
 }
