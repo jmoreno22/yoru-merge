@@ -235,6 +235,7 @@ the command palette shows the real combo, so this table cannot drift silently.
 | `Ctrl+Shift+F` / `Ctrl+Shift+D` / `Ctrl+Shift+U` | fetch / pull / push |
 | `Ctrl+F` | search commits |
 | `Ctrl+Enter` | commit |
+| `Ctrl+Z` / `Ctrl+Y` | undo / redo the last operation (inside a text field or with a dialog open, `Ctrl+Z` / `Ctrl+Y` do not act on the repository) |
 | `Ctrl+,` | settings |
 | `Ctrl+Shift+T` | switch theme |
 | `n` / `p` | next / previous hunk in the diff viewer |

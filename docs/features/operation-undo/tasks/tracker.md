@@ -24,6 +24,6 @@
 | [T16](./t16-recent-discards-group.md) | Add the Recent discards group to the Stashes section | ui | Jhoan Moreno | M | T13 | done |
 | [T17](./t17-saved-discard-diff.md) | Show a saved discard's diff with a Restore button | ui | Jhoan Moreno | S | T13 | done |
 | [T18](./t18-fidelity-and-safety-matrix.md) | Run the restore-fidelity and refusal matrix end to end | tests | Jhoan Moreno | M | T9, T10, T11 | done |
-| [T19](./t19-docs-and-release-checklist.md) | Document undo, the shortcuts and the release latency checks | docs | Jhoan Moreno | S | T14, T15, T16, T17, T18 | todo |
+| [T19](./t19-docs-and-release-checklist.md) | Document undo, the shortcuts and the release latency checks | docs | Jhoan Moreno | S | T14, T15, T16, T17, T18 | done |
 
 **Total:** 19 tasks, ~18 person-days.

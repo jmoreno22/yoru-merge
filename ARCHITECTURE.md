@@ -53,7 +53,7 @@ separators for anything that can contain a path.
 `changes`, `staging`, `hunks`, `diff`, `branches`, `branch_ops`, `tags`,
 `merge`, `stash`, `remote`, `search`, `history`, `commit_details`, `repo_state`,
 `sequencer`, `reflog`, `config`, `system`, `watcher`, `git_auth`, `advanced`,
-`ai` + `ai_message`.
+`undo`, `ai` + `ai_message`.
 
 `ai` is the one module that spawns something other than git: the AI CLI the
 user configured, for drafting commit messages. It follows `GitCmd`'s rules —
@@ -85,6 +85,39 @@ over the whole list (`graph/lane_assignment.rs`) and sliced to the page.
 noisy paths (`.git/objects/**`, `*.lock`, `node_modules`, `target`, `dist`,
 `.angular`). Each event is classified as `refs`, `worktree` or `index` so the
 frontend can refresh only what changed instead of reloading everything.
+
+### Undo
+
+`src-tauri/src/undo/` is the undo engine; `commands/undo.rs` is its IPC
+surface (`undo`, `redo`, `undo_summary`, `preview_discard`,
+`list_saved_discards`, `saved_discard_diff`, `restore_saved_discard`,
+`delete_saved_discard`). It sits where every other backend capability does —
+between the IPC and git — and the frontend reaches it through
+`tauri-git.service.ts` and `core/services/ops/undo-ops.ts`.
+
+- **Journal.** `UndoJournals` in Tauri managed state keeps one in-memory stack
+  per working-tree path, at most 50 entries, with a cursor splitting undo from
+  redo. Operations that rewrite history, branches, tags, stashes or the working
+  tree push an entry when they complete; a new entry truncates the redo half.
+  Nothing is persisted — after a restart only saved discards survive.
+- **Safety chain.** `observe.rs` reads the repository into plain data and
+  `checks.rs` decides, in a fixed order, whether an undo or redo may run. It
+  reads no git and no filesystem, so each refusal is a pure test. `apply.rs`
+  holds the executors; a ref that is not checked out moves only through
+  `update-ref` with its expected old value, so something else having moved it
+  fails the step instead of being overwritten.
+- **Saved discards.** Before a discard, a hard reset or a forced checkout
+  removes uncommitted changes, `discards.rs` copies them to
+  `<git-dir>/yoru-merge/discards/<id>/`, outside git's object store. The write
+  is all-or-nothing: a copy that cannot be completed stops the discard. Files
+  over 50 MB, and the largest ones past 500 MB per discard, are not kept and
+  are named in the confirm prompt. Opening the repository removes those older
+  than 7 days.
+- **Event.** Every change to a stack emits `undo-stack-changed` with the
+  working-tree path and the labels of what undo and redo would act on.
+  `current-repo.service.ts` routes it to the tab that owns the path;
+  `undo_summary` seeds a tab when it opens. The result toast, the palette
+  entries and the `Ctrl+Z` / `Ctrl+Y` shortcuts all read those labels.
 
 ## Frontend
 

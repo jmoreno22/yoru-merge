@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Undo and redo for what the app does to a repository.** `Ctrl+Z` undoes the
+  last operation and `Ctrl+Y` redoes it, up to the last 50 operations per
+  repository in the current session. Commit, amend, reset, rebase, merge,
+  cherry-pick, revert, creating, deleting or renaming a branch, deleting a tag,
+  dropping or popping a stash and discarding changes are covered; pushes and
+  remote branch or tag deletions are not. Undo refuses, and says why, when it
+  would overwrite later work, diverge from a published branch or act while an
+  operation is stopped in conflict. In a text field or with a dialog open the
+  shortcuts leave the repository alone; the command palette lists "Undo: …" and
+  "Redo: …" with the operation's name.
+- **Discarded changes are kept for 7 days.** Discarding a file, hunk, lines or
+  all changes — and a hard reset or forced checkout over uncommitted changes —
+  first saves a copy, untracked files included. Stashes → Recent discards lists
+  them, shows what each holds, restores or deletes it, and it survives a
+  restart. A discard is all-or-nothing: if the copy cannot be saved, nothing is
+  discarded. Files over 50 MB, and the largest files past 500 MB per discard,
+  are not kept and are named in the prompt.
+- **Prompts say what is recoverable.** The discard, hard reset and checkout
+  prompts state that a copy is kept in Stashes → Recent discards and list any
+  file that is not.
+
+### Changed
+
+- **The commit toast offers Undo instead of Push.** Push stays in the toolbar,
+  the command palette and `Ctrl+Shift+U`. Other undoable results offer Undo for
+  10 s too, and a newer one replaces the one still showing.
+- **Discard prompts no longer say "This cannot be undone".** They say a copy is
+  kept for 7 days.
+
 ## [1.2.0] - 2026-11-13
 
 ### Added

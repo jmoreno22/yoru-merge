@@ -7,7 +7,7 @@ acs: ["AC-19"]
 files_hint: ["README.md", "ARCHITECTURE.md", "CHANGELOG.md", "CONTRIBUTING.md"]
 owner: "Jhoan Moreno"
 estimate: "S"
-status: "todo"
+status: "done"
 ---
 
 # T19 — Document undo, the shortcuts and the release latency checks

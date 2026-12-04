@@ -24,6 +24,16 @@ cargo test --all-features
 All five must pass. Report the real result — a skipped check is worse than a
 failing one.
 
+## Release checklist
+
+Two latency targets are measured by hand before a release, on the 12.9k-commit
+reference repository; no automated test times them:
+
+- **Undo and redo:** p95 ≤ 500 ms for a history, branch, tag or stash
+  operation.
+- **Discard overhead:** ≤ 300 ms added, against discarding without a copy, for
+  up to 50 files totalling up to 10 MB — on both Windows and Linux.
+
 ## Commits
 
 [Conventional Commits](https://www.conventionalcommits.org):
