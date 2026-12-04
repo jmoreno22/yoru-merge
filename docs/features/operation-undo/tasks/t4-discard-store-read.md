@@ -7,7 +7,7 @@ acs: ["AC-10", "AC-11", "AC-12", "AC-13"]
 files_hint: ["src-tauri/src/undo/discards.rs"]
 owner: "Jhoan Moreno"
 estimate: "M"
-status: "todo"
+status: "done"
 ---
 
 # T4 — List, diff, restore, delete and expire saved discards

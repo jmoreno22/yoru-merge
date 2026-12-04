@@ -2,13 +2,15 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use git2::{ObjectType, Oid};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::commands::git::{git_path, validate_discard_id, validate_pathspec, GitCmd};
 use crate::models::undo::{
     DiscardOperation, DiscardPreview, DiscardTarget, NotRecoverableFile, NotRecoverableReason,
+    SavedDiscardInfo,
 };
 
 /// Spec §6: a file above this is not kept.
@@ -117,6 +119,298 @@ pub fn record_post_fingerprints(worktree: &Path, id: &str) -> Result<(), String>
     let bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
     write_synced(&tmp, &bytes).map_err(|e| format!("cannot write the manifest: {e}"))?;
     fs::rename(&tmp, &manifest_path).map_err(|e| format!("cannot write the manifest: {e}"))
+}
+
+/// What `restore` did: wrote every kept file, or refused because some changed since the discard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    Restored(Vec<String>),
+    Changed(Vec<String>),
+}
+
+/// Saved discards, newest first; `file_count` counts the kept files.
+pub fn list(worktree: &Path) -> Result<Vec<SavedDiscardInfo>, String> {
+    let Some(entries) = read_store(worktree)? else {
+        return Ok(Vec::new());
+    };
+    let mut infos: Vec<SavedDiscardInfo> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let id = entry.file_name().to_string_lossy().into_owned();
+            validate_discard_id(&id).ok()?;
+            // One unreadable folder must not hide the others.
+            let manifest = read_manifest(&entry.path()).ok()?;
+            Some(SavedDiscardInfo {
+                id,
+                created_at: manifest.created_at,
+                operation: manifest.operation,
+                file_count: manifest.files.iter().filter(|f| f.kept).count() as u32,
+            })
+        })
+        .collect();
+    infos.sort_by(|a, b| b.id.cmp(&a.id));
+    Ok(infos)
+}
+
+/// Unified diff from the working tree to the saved copies, i.e. what a restore would change.
+pub fn diff(worktree: &Path, id: &str) -> Result<String, String> {
+    const NOTHING: &str = "/dev/null";
+    let folder = saved_folder(worktree, id)?;
+    let mut text = String::new();
+    for entry in read_manifest(&folder)?.files.iter().filter(|f| f.kept) {
+        let current = inside_worktree(worktree, &entry.path)?;
+        let copy = folder.join(COPIES).join(&entry.path);
+        let side = |path: &Path, present: bool| {
+            if present && path.is_file() {
+                git_path(path)
+            } else {
+                NOTHING.to_owned()
+            }
+        };
+        let (from, to) = (side(&current, true), side(&copy, !entry.deleted));
+        if from == NOTHING && to == NOTHING {
+            continue;
+        }
+        let out = GitCmd::in_repo(&git_path(worktree))
+            .args(["diff", "--no-index", "--no-color", "--"])
+            .arg(&from)
+            .arg(&to)
+            .output()?;
+        // `--no-index` exits 1 when the sides differ.
+        if !matches!(out.status.code(), Some(0 | 1)) {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+        }
+        let paths: Vec<&str> = [&from, &to]
+            .into_iter()
+            .map(String::as_str)
+            .filter(|p| *p != NOTHING)
+            .collect();
+        text.push_str(&relative_headers(
+            &String::from_utf8_lossy(&out.stdout),
+            &paths,
+            &entry.path,
+        ));
+    }
+    Ok(text)
+}
+
+/// `--no-index` prints the absolute paths it was given in the file headers; swap them for
+/// the repository-relative path so the diff reads like a stash diff. Only header lines
+/// change: a removed line that happens to start with `-- ` is content, not a header.
+fn relative_headers(diff: &str, absolute: &[&str], rel: &str) -> String {
+    let mut in_hunk = false;
+    let mut out = String::with_capacity(diff.len());
+    for line in diff.split_inclusive('\n') {
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+        } else if line.starts_with("@@") {
+            in_hunk = true;
+        }
+        if in_hunk {
+            out.push_str(line);
+        } else {
+            out.push_str(
+                &absolute
+                    .iter()
+                    .fold(line.to_owned(), |l, a| l.replace(a, rel)),
+            );
+        }
+    }
+    out
+}
+
+/// Writes every kept file back, but only while each still has the content the discard left.
+/// A failed write puts the files already written back and returns the error.
+pub fn restore(worktree: &Path, id: &str) -> Result<RestoreOutcome, String> {
+    let folder = saved_folder(worktree, id)?;
+    let entries: Vec<ManifestFile> = read_manifest(&folder)?
+        .files
+        .into_iter()
+        .filter(|f| f.kept)
+        .collect();
+
+    // Validate everything before the first write.
+    let mut targets = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let path = inside_worktree(worktree, &entry.path)?;
+        resolves_inside(worktree, &path)?;
+        let copy = folder.join(COPIES).join(&entry.path);
+        if !entry.deleted && !copy.is_file() {
+            return Err(format!("the saved copy of {} is missing", entry.path));
+        }
+        targets.push((entry, path, copy));
+    }
+
+    let changed: Vec<String> = targets
+        .iter()
+        .filter(|(entry, path, _)| !still_as_discarded(entry, path))
+        .map(|(entry, _, _)| entry.path.clone())
+        .collect();
+    if !changed.is_empty() {
+        return Ok(RestoreOutcome::Changed(changed));
+    }
+
+    let mut undo: Vec<(PathBuf, Backup)> = Vec::new();
+    for (entry, path, copy) in &targets {
+        let step = backup(path).and_then(|previous| {
+            undo.push((path.clone(), previous));
+            put_back(entry, path, copy).map_err(|e| e.to_string())
+        });
+        if let Err(message) = step {
+            roll_back(&undo);
+            return Err(format!("cannot restore {}: {message}", entry.path));
+        }
+    }
+    Ok(RestoreOutcome::Restored(
+        entries.into_iter().map(|f| f.path).collect(),
+    ))
+}
+
+pub fn delete(worktree: &Path, id: &str) -> Result<(), String> {
+    let folder = saved_folder(worktree, id)?;
+    fs::remove_dir_all(&folder).map_err(|e| format!("cannot delete the saved discard: {e}"))
+}
+
+/// Removes saved discards older than seven days at `now`, plus `.partial` leftovers;
+/// returns the removed ids.
+pub fn expire(worktree: &Path, now: DateTime<Utc>) -> Result<Vec<String>, String> {
+    let Some(entries) = read_store(worktree)? else {
+        return Ok(Vec::new());
+    };
+    let mut removed = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let leftover = name.ends_with(".partial");
+        let expired = validate_discard_id(&name).is_ok() && is_expired(&name, now);
+        if !leftover && !expired {
+            continue;
+        }
+        fs::remove_dir_all(entry.path())
+            .map_err(|e| format!("cannot remove the saved discard {name}: {e}"))?;
+        if !leftover {
+            removed.push(name);
+        }
+    }
+    removed.sort();
+    Ok(removed)
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    created_at: String,
+    operation: DiscardOperation,
+    files: Vec<ManifestFile>,
+}
+
+#[derive(Deserialize)]
+struct ManifestFile {
+    path: String,
+    deleted: bool,
+    post_fingerprint: Option<String>,
+    kept: bool,
+}
+
+/// `None` when the store does not exist yet.
+fn read_store(worktree: &Path) -> Result<Option<fs::ReadDir>, String> {
+    match fs::read_dir(store_dir(worktree)?) {
+        Ok(entries) => Ok(Some(entries)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read the discard store: {e}")),
+    }
+}
+
+/// The folder of a saved discard; the id is validated before the filesystem is touched.
+fn saved_folder(worktree: &Path, id: &str) -> Result<PathBuf, String> {
+    validate_discard_id(id)?;
+    let folder = store_dir(worktree)?.join(id);
+    if folder.is_dir() {
+        Ok(folder)
+    } else {
+        Err("saved discard not found".into())
+    }
+}
+
+fn read_manifest(folder: &Path) -> Result<Manifest, String> {
+    let raw =
+        fs::read(folder.join(MANIFEST)).map_err(|e| format!("cannot read the manifest: {e}"))?;
+    serde_json::from_slice(&raw).map_err(|e| format!("corrupt manifest: {e}"))
+}
+
+fn is_expired(id: &str, now: DateTime<Utc>) -> bool {
+    NaiveDateTime::parse_from_str(&id[..16], "%Y%m%dT%H%M%SZ")
+        .is_ok_and(|created| now - created.and_utc() > chrono::Duration::days(7))
+}
+
+/// A symlinked parent inside the tree could still lead outside it, so the nearest
+/// existing ancestor is resolved and compared with the resolved root.
+fn resolves_inside(worktree: &Path, path: &Path) -> Result<(), String> {
+    let root = worktree
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve the working tree: {e}"))?;
+    let anchor = path
+        .ancestors()
+        .find(|a| a.exists())
+        .and_then(|a| a.canonicalize().ok());
+    match anchor {
+        Some(anchor) if anchor.starts_with(&root) => Ok(()),
+        _ => Err(format!(
+            "{} is not a path inside the repository",
+            path.display()
+        )),
+    }
+}
+
+/// Whether the file still holds what the discard left; compared by content, so
+/// staging or touching the mtime is not a change.
+fn still_as_discarded(entry: &ManifestFile, path: &Path) -> bool {
+    match (
+        &entry.post_fingerprint,
+        Oid::hash_file(ObjectType::Blob, path),
+    ) {
+        (Some(expected), Ok(actual)) => actual.to_string() == *expected,
+        (None, Err(_)) => !path.exists(),
+        _ => false,
+    }
+}
+
+type Backup = Option<(Vec<u8>, fs::Permissions)>;
+
+fn backup(path: &Path) -> Result<Backup, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            let bytes = fs::read(path).map_err(|e| e.to_string())?;
+            Ok(Some((bytes, meta.permissions())))
+        }
+        Ok(_) => Err("it is not a regular file".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn put_back(entry: &ManifestFile, path: &Path, copy: &Path) -> io::Result<()> {
+    if entry.deleted {
+        return match fs::remove_file(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    // The copy carries the executable bit where the filesystem has one.
+    copy_into(copy, path)
+}
+
+/// Best effort, newest first: the original failure is the one worth reporting.
+fn roll_back(undo: &[(PathBuf, Backup)]) {
+    for (path, previous) in undo.iter().rev() {
+        match previous {
+            Some((bytes, permissions)) => {
+                let _ = write_synced(path, bytes);
+                let _ = fs::set_permissions(path, permissions.clone());
+            }
+            None => {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
 }
 
 fn store_dir(worktree: &Path) -> Result<PathBuf, String> {
@@ -828,5 +1122,344 @@ mod tests {
         let expected = git_ok(&repo, &["hash-object", "--no-filters", "a.txt"]);
         assert_eq!(field("a.txt"), Some(Value::String(expected)));
         assert_eq!(field("gone.txt"), Some(Value::Null));
+    }
+
+    /// Saves `names`, then reverts each the way a discard would: checkout when tracked,
+    /// removal when not. Returns the id with post-discard fingerprints recorded.
+    fn discard(repo: &str, names: &[&str], now: DateTime<Utc>) -> String {
+        let id = write_saved_discard(
+            Path::new(repo),
+            DiscardOperation::DiscardAll,
+            &files(names),
+            now,
+        )
+        .expect("write");
+        for name in names {
+            if git_ok(repo, &["ls-files", "--", name]).is_empty() {
+                let _ = fs::remove_file(Path::new(repo).join(name));
+            } else {
+                git_ok(repo, &["checkout", "--", name]);
+            }
+        }
+        record_post_fingerprints(Path::new(repo), &id).expect("fingerprints");
+        id
+    }
+
+    fn read(repo: &str, name: &str) -> Vec<u8> {
+        fs::read(Path::new(repo).join(name)).expect("read")
+    }
+
+    fn rewrite_manifest(repo: &str, id: &str, edit: impl FnOnce(&mut Value)) {
+        let mut m = manifest(repo, id);
+        edit(&mut m);
+        fs::write(
+            store(repo).join(id).join("manifest.json"),
+            serde_json::to_vec(&m).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn store_entries(repo: &str) -> Vec<String> {
+        fs::read_dir(store(repo))
+            .map(|d| {
+                d.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    const BINARY: &[u8] = &[0, 159, 146, 150, 255, 0, 13, 10, 1];
+
+    #[test]
+    fn restore_writes_back_the_exact_bytes_crlf_and_binary_included() {
+        let (_dir, repo) = init_empty_repo();
+        fs::write(Path::new(&repo).join("bin.dat"), [1u8]).unwrap();
+        git_ok(&repo, &["add", "."]);
+        git_ok(&repo, &["commit", "-m", "bin"]);
+        fs::write(Path::new(&repo).join("bin.dat"), BINARY).unwrap();
+        fs::write(Path::new(&repo).join("dos.txt"), b"one\r\ntwo\r\n").unwrap();
+        let id = discard(&repo, &["bin.dat", "dos.txt"], noon());
+        assert_eq!(read(&repo, "bin.dat"), [1u8]);
+        assert!(!Path::new(&repo).join("dos.txt").exists());
+
+        let outcome = restore(Path::new(&repo), &id).expect("restore");
+
+        assert_eq!(
+            outcome,
+            RestoreOutcome::Restored(vec!["bin.dat".into(), "dos.txt".into()])
+        );
+        assert_eq!(read(&repo, "bin.dat"), BINARY);
+        assert_eq!(read(&repo, "dos.txt"), b"one\r\ntwo\r\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_brings_back_the_executable_bit() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, repo) = init_repo();
+        write_file(&repo, "run.sh", "#!/bin/sh\n");
+        let path = Path::new(&repo).join("run.sh");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let id = discard(&repo, &["run.sh"], noon());
+
+        restore(Path::new(&repo), &id).expect("restore");
+
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o111,
+            0o111
+        );
+    }
+
+    #[test]
+    fn a_deleted_entry_is_deleted_again_on_restore() {
+        let (_dir, repo) = init_repo();
+        fs::remove_file(Path::new(&repo).join("a.txt")).unwrap();
+        let id = discard(&repo, &["a.txt"], noon());
+        assert_eq!(read(&repo, "a.txt"), b"v1\n");
+
+        let outcome = restore(Path::new(&repo), &id).expect("restore");
+
+        assert_eq!(outcome, RestoreOutcome::Restored(vec!["a.txt".into()]));
+        assert!(!Path::new(&repo).join("a.txt").exists());
+    }
+
+    #[test]
+    fn one_changed_file_restores_nothing_and_names_the_changed_paths() {
+        let (_dir, repo) = init_repo();
+        write_file(&repo, "a.txt", "v2\n");
+        write_file(&repo, "b.txt", "fresh\n");
+        let id = discard(&repo, &["a.txt", "b.txt"], noon());
+        write_file(&repo, "a.txt", "edited after the discard\n");
+
+        let outcome = restore(Path::new(&repo), &id).expect("a refusal is not an error");
+
+        assert_eq!(outcome, RestoreOutcome::Changed(vec!["a.txt".into()]));
+        assert_eq!(read(&repo, "a.txt"), b"edited after the discard\n");
+        assert!(!Path::new(&repo).join("b.txt").exists());
+        assert!(store(&repo).join(&id).exists(), "the saved discard stays");
+    }
+
+    #[test]
+    fn a_file_recreated_after_the_discard_counts_as_changed() {
+        let (_dir, repo) = init_repo();
+        write_file(&repo, "b.txt", "fresh\n");
+        let id = discard(&repo, &["b.txt"], noon());
+        write_file(&repo, "b.txt", "something else\n");
+
+        let outcome = restore(Path::new(&repo), &id).expect("restore");
+
+        assert_eq!(outcome, RestoreOutcome::Changed(vec!["b.txt".into()]));
+    }
+
+    #[test]
+    fn staging_or_touching_the_mtime_is_not_a_change() {
+        let (_dir, repo) = init_repo();
+        write_file(&repo, "a.txt", "v2\n");
+        let id = discard(&repo, &["a.txt"], noon());
+        git_ok(&repo, &["add", "a.txt"]);
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        File::options()
+            .write(true)
+            .open(Path::new(&repo).join("a.txt"))
+            .and_then(|f| f.set_modified(later))
+            .expect("touch");
+
+        let outcome = restore(Path::new(&repo), &id).expect("restore");
+
+        assert_eq!(outcome, RestoreOutcome::Restored(vec!["a.txt".into()]));
+        assert_eq!(read(&repo, "a.txt"), b"v2\n");
+    }
+
+    #[test]
+    fn a_manifest_path_leaving_the_tree_is_rejected_before_any_write() {
+        let (_dir, outside) = init_empty_repo();
+        let absolute = format!("{}/escaped.txt", outside.replace('\\', "/"));
+        for bad in ["../escaped.txt".to_owned(), absolute] {
+            let (_dir, repo) = init_repo();
+            write_file(&repo, "a.txt", "v2\n");
+            let id = discard(&repo, &["a.txt"], noon());
+            rewrite_manifest(&repo, &id, |m| {
+                let mut escaping = m["files"][0].clone();
+                escaping["path"] = Value::String(bad.clone());
+                escaping["post_fingerprint"] = Value::Null;
+                m["files"].as_array_mut().unwrap().push(escaping);
+            });
+            let escaped = Path::new(&repo).join("../escaped.txt");
+
+            let result = restore(Path::new(&repo), &id);
+
+            assert!(result.is_err(), "{bad} must be rejected, got {result:?}");
+            assert_eq!(
+                read(&repo, "a.txt"),
+                b"v1\n",
+                "nothing may be written first"
+            );
+            assert!(!escaped.exists());
+            assert!(!Path::new(&outside).join("escaped.txt").exists());
+        }
+    }
+
+    #[test]
+    fn a_failed_write_puts_the_files_already_written_back() {
+        let (_dir, repo) = init_repo();
+        write_file(&repo, "a.txt", "v2\n");
+        write_file(&repo, "dir/b.txt", "fresh\n");
+        let id = discard(&repo, &["a.txt", "dir/b.txt"], noon());
+        // A plain file where the folder of the second copy belongs makes that write fail
+        // after a.txt was already written.
+        let blocker = Path::new(&repo).join("dir");
+        let _ = fs::remove_dir(&blocker);
+        fs::write(&blocker, "in the way\n").unwrap();
+
+        let result = restore(Path::new(&repo), &id);
+
+        assert!(result.is_err(), "expected a write failure, got {result:?}");
+        assert_eq!(
+            read(&repo, "a.txt"),
+            b"v1\n",
+            "a.txt back to its post-discard content"
+        );
+        assert_eq!(read(&repo, "dir"), b"in the way\n");
+    }
+
+    #[test]
+    fn list_is_newest_first_and_counts_the_kept_files() {
+        let (_dir, repo) = init_repo();
+        write_file(&repo, "a.txt", "v2\n");
+        let older = discard(&repo, &["a.txt"], noon());
+        write_file(&repo, "x.txt", "x\n");
+        write_file(&repo, "y.txt", "y\n");
+        sparse(&repo, "huge.bin", MAX_FILE_BYTES + 1);
+        let later = noon() + chrono::Duration::minutes(5);
+        let newer = write_saved_discard(
+            Path::new(&repo),
+            DiscardOperation::DiscardFile,
+            &files(&["x.txt", "y.txt", "huge.bin"]),
+            later,
+        )
+        .unwrap();
+
+        let listed = list(Path::new(&repo)).expect("list");
+
+        let got: Vec<_> = listed
+            .iter()
+            .map(|i| (i.id.as_str(), i.file_count))
+            .collect();
+        assert_eq!(got, [(newer.as_str(), 2), (older.as_str(), 1)]);
+        assert_eq!(listed[0].created_at, "2026-12-04T10:20:30Z");
+        assert_eq!(listed[0].operation, DiscardOperation::DiscardFile);
+    }
+
+    #[test]
+    fn list_ignores_partial_leftovers_and_an_empty_store_is_empty() {
+        let (_dir, repo) = init_repo();
+        assert!(list(Path::new(&repo)).expect("no store yet").is_empty());
+        fs::create_dir_all(store(&repo).join("20261204T101530Z-01.partial/files")).unwrap();
+
+        assert!(list(Path::new(&repo)).expect("list").is_empty());
+    }
+
+    #[test]
+    fn diff_shows_what_a_restore_would_change() {
+        let (_dir, repo) = init_repo();
+        write_file(&repo, "a.txt", "v2\n");
+        let id = discard(&repo, &["a.txt"], noon());
+
+        let text = diff(Path::new(&repo), &id).expect("diff");
+
+        assert!(text.contains("a.txt"), "{text}");
+        assert!(text.contains("-v1"), "{text}");
+        assert!(text.contains("+v2"), "{text}");
+        assert_relative_headers(&text, &repo, "a.txt");
+        assert!(text.contains("--- a/a.txt"), "{text}");
+        assert!(text.contains("+++ b/a.txt"), "{text}");
+    }
+
+    fn assert_relative_headers(text: &str, repo: &str, rel: &str) {
+        let header = format!("diff --git a/{rel} b/{rel}");
+        assert!(text.contains(&header), "{text}");
+        for leaked in [repo, &repo.replace('\\', "/"), "yoru-merge/discards"] {
+            assert!(!text.contains(leaked), "{leaked} leaked: {text}");
+        }
+    }
+
+    #[test]
+    fn diff_of_a_removed_file_shows_its_whole_content_as_added() {
+        let (_dir, repo) = init_repo();
+        write_file(&repo, "b.txt", "fresh\n");
+        let id = discard(&repo, &["b.txt"], noon());
+
+        let text = diff(Path::new(&repo), &id).expect("diff");
+
+        assert!(text.contains("+fresh"), "{text}");
+        assert_relative_headers(&text, &repo, "b.txt");
+        assert!(text.contains("--- /dev/null"), "{text}");
+        assert!(text.contains("+++ b/b.txt"), "{text}");
+    }
+
+    #[test]
+    fn delete_leaves_nothing_of_that_id_under_the_store() {
+        let (_dir, repo) = init_repo();
+        write_file(&repo, "dir/b.txt", "secret\n");
+        let doomed = discard(&repo, &["dir/b.txt"], noon());
+        write_file(&repo, "c.txt", "keep me\n");
+        let kept = discard(&repo, &["c.txt"], noon() + chrono::Duration::seconds(1));
+
+        delete(Path::new(&repo), &doomed).expect("delete");
+
+        assert_eq!(store_entries(&repo), [kept]);
+        assert_eq!(list(Path::new(&repo)).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn unknown_or_malformed_ids_are_errors() {
+        let (_dir, repo) = init_repo();
+        let wt = Path::new(&repo);
+        for id in ["20261204T101530Z-09", "../outside", ""] {
+            assert!(diff(wt, id).is_err(), "diff {id}");
+            assert!(restore(wt, id).is_err(), "restore {id}");
+            assert!(delete(wt, id).is_err(), "delete {id}");
+        }
+    }
+
+    #[test]
+    fn expiry_removes_after_seven_days_and_keeps_just_inside_the_window() {
+        let week = chrono::Duration::days(7);
+        let second = chrono::Duration::seconds(1);
+        for (now, removed) in [
+            (noon() + week + second, true),
+            (noon() + week - second, false),
+        ] {
+            let (_dir, repo) = init_repo();
+            write_file(&repo, "b.txt", "fresh\n");
+            let id = discard(&repo, &["b.txt"], noon());
+
+            let gone = expire(Path::new(&repo), now).expect("expire");
+
+            assert_eq!(gone, if removed { vec![id.clone()] } else { vec![] });
+            assert_eq!(
+                store_entries(&repo),
+                if removed { vec![] } else { vec![id] }
+            );
+        }
+    }
+
+    #[test]
+    fn expiry_removes_only_the_old_discards_and_the_partial_leftovers() {
+        let (_dir, repo) = init_repo();
+        write_file(&repo, "b.txt", "old\n");
+        let old = discard(&repo, &["b.txt"], noon());
+        let now = noon() + chrono::Duration::days(8);
+        write_file(&repo, "c.txt", "recent\n");
+        let recent = discard(&repo, &["c.txt"], now - chrono::Duration::days(1));
+        let partial = store(&repo).join("20261204T101530Z-07.partial");
+        fs::create_dir_all(partial.join("files")).unwrap();
+
+        let gone = expire(Path::new(&repo), now).expect("expire");
+
+        assert_eq!(gone, [old]);
+        assert_eq!(store_entries(&repo), [recent]);
+        assert!(!partial.exists());
     }
 }
