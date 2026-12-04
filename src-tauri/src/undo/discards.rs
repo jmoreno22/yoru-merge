@@ -483,8 +483,12 @@ fn stage(
     for (c, reason) in candidates.iter().zip(reasons) {
         let kept = reason.is_none();
         if kept && c.kind == Kind::Regular {
-            copy_into(&c.path, &partial.join(COPIES).join(&c.rel))
-                .map_err(|e| format!("cannot keep a copy of {}: {e}", c.rel))?;
+            copy_into(&c.path, &partial.join(COPIES).join(&c.rel)).map_err(|e| {
+                format!(
+                    "Nothing discarded: couldn't keep a copy of {} ({e}).",
+                    c.rel
+                )
+            })?;
         }
         entries.push(json!({
             "path": c.rel,

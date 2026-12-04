@@ -16,7 +16,9 @@ describe('discardSummary', () => {
     const summary = discardSummary(['new.ts'], new Set(['new.ts']));
     expect(summary.title).toBe('Delete file?');
     expect(summary.body).toContain('1 untracked file');
-    expect(summary.body).toContain('deleted permanently');
+    expect(summary.body).toContain(
+      'will be removed; a copy is kept in Stashes → Recent discards for 7 days.',
+    );
     expect(summary.confirmLabel).toBe('Delete');
   });
 

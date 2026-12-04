@@ -127,7 +127,6 @@ export class StagingOps {
       [],
       {
         busy: [state.stagingBusy],
-        failure: 'Discard failed',
         success:
           files.length === 1
             ? `Discarded ${files[0]}`

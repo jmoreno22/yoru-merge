@@ -5,7 +5,10 @@
   [dismissible]="false"
   (closed)="cancel.emit()"
 >
-  <p dialog-body class="text-[var(--app-text-muted)]">{{ summary().body }}</p>
+  <p dialog-body class="text-[var(--app-text-muted)]">
+    {{ summary().body }}
+    A copy is kept in Stashes → Recent discards for 7 days.
+  </p>
 
   <ul
     dialog-body
@@ -23,13 +26,35 @@
     }
   </ul>
 
+  @if (rows().length > 0) {
+    <section dialog-body data-testid="not-recoverable">
+      <yoru-section-header label="Not recoverable" [count]="rows().length" />
+      <ul class="flex flex-col gap-1 pt-2 font-mono text-y-sm">
+        @for (row of rows(); track row.path) {
+          <li data-testid="not-recoverable-row" class="flex items-center gap-2">
+            <yoru-badge type="tag" label="not kept" />
+            <span class="truncate text-[var(--app-text)]" [title]="row.path">
+              {{ row.path }}
+            </span>
+            <span class="ml-auto shrink-0 text-[var(--app-text-muted)]">
+              {{ row.size }}
+            </span>
+            <span class="shrink-0 text-git-deleted-ink">{{ row.reason }}</span>
+          </li>
+        }
+      </ul>
+    </section>
+  }
+
   <yoru-button dialog-actions variant="ghost" (click)="cancel.emit()">
     Cancel
   </yoru-button>
   <yoru-button
     dialog-actions
+    data-testid="discard-confirm"
     variant="danger"
     icon="lucideTrash2"
+    [loading]="loading()"
     (click)="confirm.emit()"
   >
     {{ summary().confirmLabel }}

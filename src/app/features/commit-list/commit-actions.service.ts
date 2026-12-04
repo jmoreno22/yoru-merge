@@ -1,7 +1,10 @@
 import { computed, Injectable, inject } from '@angular/core';
-import type { RefInfo, ResetMode } from '../../core/models';
+import type { DiscardPreview, RefInfo, ResetMode } from '../../core/models';
 import { CurrentRepoService } from '../../core/services/current-repo.service';
+import { messageFromUnknown } from '../../core/services/git-auth-error';
 import { UndoOps } from '../../core/services/ops';
+import { notRecoverableSentence } from '../../core/services/ops/not-recoverable';
+import { TauriGitService } from '../../core/services/tauri-git.service';
 import { ToastService } from '../../core/services/toast.service';
 import { commitUrl, parseRemoteUrl, shortSha, validateRefName } from '../../core/utils';
 import { RefsActions } from '../../shared/components/sidebar/refs-actions.service';
@@ -52,6 +55,7 @@ export class CommitActions {
   private readonly prompts = inject(CommitPromptService);
   private readonly clipboard = inject(ClipboardService);
   private readonly toast = inject(ToastService);
+  private readonly git = inject(TauriGitService);
   private readonly rebase = inject(InteractiveRebaseService);
   private readonly refs = inject(RefsActions);
 
@@ -228,9 +232,15 @@ export class CommitActions {
 
     if (mode === 'hard') {
       const dirty = this.repo.stagedCount() + this.repo.unstagedCount();
+      let body = `${branch} will point at ${short} and every staged and unstaged change will be thrown away.`;
+      if (dirty > 0) {
+        const preview = await this.previewTrackedChanges();
+        if (!preview) return;
+        body = `${branch} will point at ${short}. Every staged and unstaged change (${dirty} changed files) is kept in Stashes → Recent discards for 7 days.${notRecoverableSentence(preview.not_recoverable)}`;
+      }
       const ok = await this.dialogs.confirm({
         title: `Reset ${branch} to ${short}`,
-        body: `${branch} will point at ${short} and every staged and unstaged change will be thrown away${dirty > 0 ? ` (${dirty} changed files)` : ''}.`,
+        body,
         confirmLabel: 'Reset and discard',
         tone: 'danger',
         doubleConfirm: true,
@@ -251,6 +261,18 @@ export class CommitActions {
     }
 
     await this.repo.resetToCommitAction(sha, mode);
+  }
+
+  /** `null` after toasting the failure: nothing may be asked or discarded blind. */
+  private async previewTrackedChanges(): Promise<DiscardPreview | null> {
+    const path = this.repo.repo()?.path;
+    if (!path) return null;
+    try {
+      return await this.git.previewDiscard(path, { kind: 'tracked_changes' });
+    } catch (error: unknown) {
+      this.toast.error(messageFromUnknown(error));
+      return null;
+    }
   }
 
   /** Replays the commit as a `fixup` onto its parent through a rebase todo. */

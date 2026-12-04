@@ -7,7 +7,7 @@ acs: ["AC-02b", "AC-08", "AC-09"]
 files_hint: ["src/app/features/working-changes/discard-confirm-modal.ts", "src/app/features/working-changes/discard-confirm-modal.html", "src/app/features/commit-list/commit-actions.service.ts", "src/app/shared/components/sidebar/checkout-dirty-dialog.ts", "src/app/shared/components/sidebar/checkout-dirty-dialog.html"]
 owner: "Jhoan Moreno"
 estimate: "M"
-status: "todo"
+status: "done"
 ---
 
 # T15 — Show recoverability in the discard, hard reset and forced checkout prompts
