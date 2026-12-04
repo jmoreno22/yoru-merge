@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::undo::entry::OperationKind;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum UndoOutcome {
@@ -57,6 +59,8 @@ pub enum StoppedKind {
 pub struct UndoSummary {
     pub undo_label: Option<String>,
     pub redo_label: Option<String>,
+    pub undo_kind: Option<OperationKind>,
+    pub redo_kind: Option<OperationKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,15 +263,35 @@ mod tests {
     }
 
     #[test]
-    fn summary_serialises_both_labels_with_null_for_an_empty_side() {
+    fn summary_serialises_labels_and_kinds_with_null_for_an_empty_side() {
         let summary = UndoSummary {
             undo_label: Some("Commit \"Fix\"".into()),
             redo_label: None,
+            undo_kind: Some(OperationKind::StashPop),
+            redo_kind: None,
         };
         assert_eq!(
             to_json(&summary),
-            json!({ "undo_label": "Commit \"Fix\"", "redo_label": null })
+            json!({
+                "undo_label": "Commit \"Fix\"",
+                "redo_label": null,
+                "undo_kind": "stash_pop",
+                "redo_kind": null
+            })
         );
+    }
+
+    #[test]
+    fn operation_kind_serialises_in_snake_case() {
+        assert_eq!(
+            to_json(&OperationKind::BranchDelete),
+            json!("branch_delete")
+        );
+        assert_eq!(
+            to_json(&OperationKind::InteractiveRebase),
+            json!("interactive_rebase")
+        );
+        assert_eq!(to_json(&OperationKind::ResetHard), json!("reset_hard"));
     }
 
     #[test]

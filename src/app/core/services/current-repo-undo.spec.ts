@@ -9,7 +9,7 @@ import {
   restoreTauriEventBridge,
 } from '../../../testing/tauri-events';
 import { createTauriGitStub, type TauriGitStub } from '../../../testing/tauri-git-stub';
-import type { UndoStackChanged, UndoSummary } from '../models';
+import type { OperationKind, UndoStackChanged, UndoSummary } from '../models';
 import { CurrentRepoService } from './current-repo.service';
 import { TauriGitService } from './tauri-git.service';
 import { WorkspaceStore } from './workspace.store';
@@ -17,20 +17,28 @@ import { WorkspaceStore } from './workspace.store';
 const PATH_A = '/work/a';
 const PATH_B = '/work/b';
 
-const summary = (undo: string | null, redo: string | null): UndoSummary => ({
+const summary = (
+  undo: string | null,
+  redo: string | null,
+  undoKind: OperationKind | null = null,
+  redoKind: OperationKind | null = null,
+): UndoSummary => ({
   undo_label: undo,
   redo_label: redo,
+  undo_kind: undoKind,
+  redo_kind: redoKind,
 });
 
 const stackChanged = (
   path: string,
   undo: string | null,
   redo: string | null,
+  undoKind: OperationKind | null = null,
+  redoKind: OperationKind | null = null,
 ): Promise<void> =>
   emit('undo-stack-changed', {
     path,
-    undo_label: undo,
-    redo_label: redo,
+    ...summary(undo, redo, undoKind, redoKind),
   } satisfies UndoStackChanged);
 
 describe('undo state of the open tabs', () => {
@@ -74,9 +82,11 @@ describe('undo state of the open tabs', () => {
   });
 
   it('reads undo_summary for a tab when it opens and seeds its labels', async () => {
-    stub.responses['undo_summary'] = summary('Commit "Seed"', null);
+    stub.responses['undo_summary'] = summary('Commit "Seed"', null, 'commit');
     await openBoth();
     await vi.waitFor(() => expect(tab(PATH_A).undoLabel()).toBe('Commit "Seed"'));
+    expect(tab(PATH_A).undoKind()).toBe('commit');
+    expect(tab(PATH_A).redoKind()).toBeNull();
 
     expect(summaryCalls().map((call) => call.args)).toContainEqual([PATH_A]);
     expect(tab(PATH_A).redoLabel()).toBeNull();
@@ -100,24 +110,42 @@ describe('undo state of the open tabs', () => {
   it('updates only the matching tab when undo-stack-changed arrives', async () => {
     await openBoth();
 
-    await stackChanged(PATH_B, 'Delete branch feature/x', 'Commit "Seed"');
+    await stackChanged(
+      PATH_B,
+      'Delete branch feature/x',
+      'Commit "Seed"',
+      'branch_delete',
+      'commit',
+    );
 
     await vi.waitFor(() =>
       expect(tab(PATH_B).undoLabel()).toBe('Delete branch feature/x'),
     );
     expect(tab(PATH_B).redoLabel()).toBe('Commit "Seed"');
+    expect(tab(PATH_B).undoKind()).toBe('branch_delete');
+    expect(tab(PATH_B).redoKind()).toBe('commit');
+    expect(tab(PATH_A).undoKind()).toBeNull();
     expect(tab(PATH_A).undoLabel()).toBeNull();
     expect(tab(PATH_A).redoLabel()).toBeNull();
   });
 
   it('clears a label when the event carries null for that side', async () => {
     await openBoth();
-    await stackChanged(PATH_A, 'Commit "Seed"', 'Reset to "abc"');
+    await stackChanged(
+      PATH_A,
+      'Commit "Seed"',
+      'Reset to "abc"',
+      'commit',
+      'reset_hard',
+    );
     await vi.waitFor(() => expect(tab(PATH_A).undoLabel()).toBe('Commit "Seed"'));
+    expect(tab(PATH_A).redoKind()).toBe('reset_hard');
 
-    await stackChanged(PATH_A, 'Commit "Seed"', null);
+    await stackChanged(PATH_A, 'Commit "Seed"', null, 'commit', null);
 
     await vi.waitFor(() => expect(tab(PATH_A).redoLabel()).toBeNull());
+    expect(tab(PATH_A).redoKind()).toBeNull();
+    expect(tab(PATH_A).undoKind()).toBe('commit');
     expect(tab(PATH_A).undoLabel()).toBe('Commit "Seed"');
   });
 

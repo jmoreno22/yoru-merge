@@ -100,7 +100,21 @@ pub enum StoppedKind { Merge, Rebase, CherryPick, Revert }
 pub struct UndoSummary {
     pub undo_label: Option<String>,
     pub redo_label: Option<String>,
+    pub undo_kind: Option<OperationKind>,   // snake_case; lets the UI branch on a type, not on the label (ADR-0004)
+    pub redo_kind: Option<OperationKind>,
 }
+// `undo-stack-changed` carries the same four fields plus `path`.
+//
+// Labels are display text owned by the backend, never parsed by the UI except the one
+// documented match below. Format: `Commit "<summary>"`, `Amend "<summary>"`,
+// `Reset <branch> to <short sha>`, `Rebase <branch>`, `Interactive rebase <branch>`,
+// `Merge <source> into <branch>`, `Cherry-pick <short sha>`, `Revert <short sha>`,
+// `Create branch <name>`, `Delete branch <name>`, `Rename branch <old> to <new>`,
+// `Delete tag <name>`, `Drop stash "<message>"`, `Pop stash "<message>"`,
+// `Discard <path>` / `Discard <n> files`, `Discard hunk in <path>`,
+// `Discard lines in <path>`, `Discard all changes`.
+// The UI matches `Delete branch <name>` only to attach the AC-03 remote note to the
+// branch it deleted on both sides.
 
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DiscardTarget {

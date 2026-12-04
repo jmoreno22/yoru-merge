@@ -7,7 +7,7 @@ acs: ["AC-03", "AC-03b", "AC-04", "AC-05b", "AC-10", "AC-14", "AC-15", "AC-16", 
 files_hint: ["src/app/core/services/ops/undo-ops.ts", "src/app/core/services/current-repo.service.ts"]
 owner: "Jhoan Moreno"
 estimate: "M"
-status: "todo"
+status: "done"
 ---
 
 # T13 — Add undo-ops and map every outcome to a toast or refusal notice

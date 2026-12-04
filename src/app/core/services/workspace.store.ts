@@ -16,6 +16,7 @@ import {
   type ConflictFile,
   type FetchProgress,
   type GraphData,
+  type OperationKind,
   type ReflogEntry,
   type RemoteInfo,
   type RepoConfig,
@@ -58,6 +59,8 @@ function repoStateDefaults() {
     /** Heads of the undo and redo stacks; `null` is an empty side. */
     undoLabel: null as string | null,
     redoLabel: null as string | null,
+    undoKind: null as OperationKind | null,
+    redoKind: null as OperationKind | null,
     savedDiscards: [] as SavedDiscardInfo[],
 
     /** Shared scroll position between commit list and branch graph. */
@@ -197,6 +200,8 @@ export class RepoState {
   readonly repoState = this.fields.repoState;
   readonly undoLabel = this.fields.undoLabel;
   readonly redoLabel = this.fields.redoLabel;
+  readonly undoKind = this.fields.undoKind;
+  readonly redoKind = this.fields.redoKind;
   readonly savedDiscards = this.fields.savedDiscards;
 
   // ── selection & diff ──────────────────────────────────────────────────

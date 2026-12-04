@@ -20,11 +20,13 @@ pub struct UndoStackChanged {
     pub path: String,                 // working-tree path, forward slashes as everywhere else
     pub undo_label: Option<String>,   // null = nothing to undo
     pub redo_label: Option<String>,   // null = nothing to redo
+    pub undo_kind: Option<OperationKind>, // snake_case; the UI branches on this, not on the label
+    pub redo_kind: Option<OperationKind>,
 }
 ```
 
 ```json
-{ "path": "C:/work/demo", "undo_label": "Delete branch feature/x", "redo_label": null }
+{ "path": "C:/work/demo", "undo_label": "Delete branch feature/x", "redo_label": null, "undo_kind": "branch_delete", "redo_kind": null }
 ```
 
 Emitted after: a recorded operation completes; a pending entry is finalised by

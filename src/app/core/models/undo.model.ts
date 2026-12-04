@@ -36,9 +36,36 @@ export type UndoOutcome =
   | { kind: 'refused'; reason: Refusal }
   | { kind: 'failed'; message: string };
 
+/** Pinned to `OperationKind` in `src-tauri/src/undo/entry.rs`. */
+export const OPERATION_KINDS = [
+  'commit',
+  'amend',
+  'reset_soft',
+  'reset_mixed',
+  'reset_hard',
+  'rebase',
+  'interactive_rebase',
+  'merge',
+  'cherry_pick',
+  'revert',
+  'branch_create',
+  'branch_delete',
+  'branch_rename',
+  'tag_delete',
+  'stash_drop',
+  'stash_pop',
+  'discard_file',
+  'discard_hunk',
+  'discard_lines',
+  'discard_all',
+] as const;
+export type OperationKind = (typeof OPERATION_KINDS)[number];
+
 export interface UndoSummary {
   undo_label: string | null;
   redo_label: string | null;
+  undo_kind: OperationKind | null;
+  redo_kind: OperationKind | null;
 }
 
 /** Payload of the backend `undo-stack-changed` event. */

@@ -55,6 +55,7 @@ import {
   StagingOps,
   StashOps,
   SystemOps,
+  UndoOps,
 } from './ops';
 import {
   type CloneOptions,
@@ -90,6 +91,7 @@ export class CurrentRepoService {
   private readonly stashOps = inject(StashOps);
   private readonly sequencerOps = inject(SequencerOps);
   private readonly systemOps = inject(SystemOps);
+  private readonly undoOps = inject(UndoOps);
   private readonly configOps = inject(ConfigOps);
   private readonly aiOps = inject(AiOps);
 
@@ -286,6 +288,29 @@ export class CurrentRepoService {
   /** The manual refresh: it changes nothing, so whatever it finds came from outside. */
   async refreshAll(): Promise<void> {
     await this.repoOps.refreshAll(this.activeOrFallback(), 'external');
+  }
+
+  // -- undo -----------------------------------------------------------------
+
+  async undoAction(): Promise<void> {
+    await this.undoOps.undo(this.activeOrFallback());
+  }
+
+  async redoAction(): Promise<void> {
+    await this.undoOps.redo(this.activeOrFallback());
+  }
+
+  async restoreSavedDiscardAction(id: string, fileCount: number): Promise<void> {
+    await this.undoOps.restore(this.activeOrFallback(), id, fileCount);
+  }
+
+  deleteSavedDiscardAction(id: string): Promise<boolean> {
+    return this.undoOps.deleteSavedDiscard(this.activeOrFallback(), id);
+  }
+
+  /** Remembers a delete-both so the undo toast can say the remote stays deleted. */
+  noteDeletedBoth(branch: string, remote: string): void {
+    this.undoOps.noteDeletedBoth(this.activeOrFallback(), branch, remote);
   }
 
   async refreshChanges(): Promise<void> {
@@ -869,6 +894,8 @@ export class CurrentRepoService {
         if (!state) return;
         state.undoLabel.set(event.payload.undo_label);
         state.redoLabel.set(event.payload.redo_label);
+        state.undoKind.set(event.payload.undo_kind);
+        state.redoKind.set(event.payload.redo_kind);
       });
       this.repoUnlisten = await listen<RepoChangedPayload>('repo-changed', (event) => {
         const state = this.workspace.findByPath(event.payload.path);
@@ -906,6 +933,8 @@ export class CurrentRepoService {
       const summary = await this.git.undoSummary(state.repo()?.path ?? state.path);
       state.undoLabel.set(summary.undo_label);
       state.redoLabel.set(summary.redo_label);
+      state.undoKind.set(summary.undo_kind);
+      state.redoKind.set(summary.redo_kind);
     } catch {
       // The labels only enable a button; a failed read leaves the last known ones.
     }

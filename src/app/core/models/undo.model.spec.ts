@@ -3,6 +3,7 @@ import {
   DISCARD_OPERATIONS,
   type DiscardPreview,
   NOT_RECOVERABLE_REASONS,
+  OPERATION_KINDS,
   REFUSAL_KINDS,
   type SavedDiscardInfo,
   STOPPED_KINDS,
@@ -69,11 +70,39 @@ describe('undo models against the contract examples', () => {
 
   it('parses the undo-stack-changed payload with a null redo side', () => {
     const payload = JSON.parse(
-      '{ "path": "C:/work/demo", "undo_label": "Delete branch feature/x", "redo_label": null }',
+      '{ "path": "C:/work/demo", "undo_label": "Delete branch feature/x", "redo_label": null, "undo_kind": "branch_delete", "redo_kind": null }',
     ) as UndoStackChanged;
 
     expect(payload.undo_label).toBe('Delete branch feature/x');
     expect(payload.redo_label).toBeNull();
+    expect(payload.undo_kind).toBe('branch_delete');
+    expect(payload.redo_kind).toBeNull();
+    expect(OPERATION_KINDS).toContain(payload.undo_kind);
+  });
+
+  it('lists every operation kind of the Rust enum', () => {
+    expect([...OPERATION_KINDS].sort()).toEqual([
+      'amend',
+      'branch_create',
+      'branch_delete',
+      'branch_rename',
+      'cherry_pick',
+      'commit',
+      'discard_all',
+      'discard_file',
+      'discard_hunk',
+      'discard_lines',
+      'interactive_rebase',
+      'merge',
+      'rebase',
+      'reset_hard',
+      'reset_mixed',
+      'reset_soft',
+      'revert',
+      'stash_drop',
+      'stash_pop',
+      'tag_delete',
+    ]);
   });
 
   it('lists the four not-recoverable reasons the Rust enum carries', () => {

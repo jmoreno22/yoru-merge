@@ -1,6 +1,7 @@
 import { computed, Injectable, inject } from '@angular/core';
 import type { RefInfo, ResetMode } from '../../core/models';
 import { CurrentRepoService } from '../../core/services/current-repo.service';
+import { UndoOps } from '../../core/services/ops';
 import { ToastService } from '../../core/services/toast.service';
 import { commitUrl, parseRemoteUrl, shortSha, validateRefName } from '../../core/utils';
 import { RefsActions } from '../../shared/components/sidebar/refs-actions.service';
@@ -53,6 +54,10 @@ export class CommitActions {
   private readonly toast = inject(ToastService);
   private readonly rebase = inject(InteractiveRebaseService);
   private readonly refs = inject(RefsActions);
+
+  constructor() {
+    inject(UndoOps).setRevertHandler((sha) => this.revert(sha));
+  }
 
   /** Names a new branch cannot take, so the dialog says no before git does. */
   private readonly takenNames = computed<string[]>(() => [

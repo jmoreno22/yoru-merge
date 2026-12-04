@@ -10,3 +10,4 @@ export * from './sequencer-ops';
 export * from './staging-ops';
 export * from './stash-ops';
 export * from './system-ops';
+export * from './undo-ops';

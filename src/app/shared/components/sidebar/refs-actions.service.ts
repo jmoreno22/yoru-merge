@@ -350,6 +350,7 @@ export class RefsActions {
     });
     if (!confirmed) return;
     if (await this.repo.deleteBranchAction(node.branch.name, false)) {
+      this.repo.noteDeletedBoth(node.branch.name, remote);
       await this.repo.deleteRemoteBranchAction(remote, remoteBranch);
     }
   }

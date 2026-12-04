@@ -1,3 +1,5 @@
+use serde::{Deserialize, Serialize};
+
 /// Ref position recorded around an operation; `None` = the ref did not exist
 /// (`before`) or was deleted (`after`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +36,8 @@ pub struct FileContent {
     pub content: Option<Vec<u8>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum OperationKind {
     Commit,
     Amend,
