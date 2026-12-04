@@ -7,7 +7,7 @@ acs: ["AC-05", "AC-06", "AC-13"]
 files_hint: ["src-tauri/src/undo/mod.rs", "src-tauri/src/undo/entry.rs", "src-tauri/src/models/undo.rs", "src-tauri/src/models/mod.rs", "src-tauri/src/lib.rs"]
 owner: "Jhoan Moreno"
 estimate: "M"
-status: "todo"
+status: "done"
 ---
 
 # T1 — Add the undo journal module and the shared undo models

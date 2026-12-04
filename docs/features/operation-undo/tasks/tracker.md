@@ -6,7 +6,7 @@
 
 | # | Task | Layer | Owner | Estimate | Blocked by | Status |
 |---|---|---|---|---|---|---|
-| [T1](./t1-undo-journal-core.md) | Add the undo journal module and the shared undo models | domain | Jhoan Moreno | M | — | todo |
+| [T1](./t1-undo-journal-core.md) | Add the undo journal module and the shared undo models | domain | Jhoan Moreno | M | — | done |
 | [T2](./t2-safety-chain.md) | Implement the ordered safety chain as a pure function | domain | Jhoan Moreno | M | T1 | todo |
 | [T3](./t3-discard-store-write.md) | Write saved discards all-or-nothing with the recoverable limits | infra | Jhoan Moreno | M | T1 | todo |
 | [T4](./t4-discard-store-read.md) | List, diff, restore, delete and expire saved discards | infra | Jhoan Moreno | M | T3 | todo |

@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod graph;
 pub mod models;
+pub mod undo;
 pub use models::*;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -16,6 +17,7 @@ pub fn run() {
         .manage(commands::history::HistoryCache::default())
         .manage(commands::repo::CloneState::default())
         .manage(commands::branches::AheadBehindCache::default())
+        .manage(undo::UndoJournals::default())
         .invoke_handler(tauri::generate_handler![
             commands::repo::open_repo,
             commands::repo::clone_repo,

@@ -9,6 +9,7 @@ pub mod rebase;
 pub mod remote;
 pub mod repo;
 pub mod stash;
+pub mod undo;
 
 pub use blame::*;
 pub use branch::*;
@@ -21,6 +22,7 @@ pub use rebase::*;
 pub use remote::*;
 pub use repo::*;
 pub use stash::*;
+pub use undo::*;
 
 pub mod commit_details;
 pub mod compare;
