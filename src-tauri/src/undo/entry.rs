@@ -45,6 +45,8 @@ pub struct JournalEntry {
     pub touched_files: Vec<FileFingerprint>,
     pub saved_discard_id: Option<String>,
     pub pending: bool,
+    /// The branch the operation left checked out; `None` when it does not move HEAD.
+    pub head_branch: Option<String>,
 }
 
 impl JournalEntry {
@@ -57,7 +59,13 @@ impl JournalEntry {
             touched_files: Vec::new(),
             saved_discard_id: None,
             pending: false,
+            head_branch: None,
         }
+    }
+
+    pub fn with_head_branch(mut self, branch: &str) -> Self {
+        self.head_branch = Some(branch.to_owned());
+        self
     }
 
     /// An operation stopped on conflicts: not undoable until finalised.

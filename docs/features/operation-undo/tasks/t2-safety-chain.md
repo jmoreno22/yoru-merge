@@ -7,7 +7,7 @@ acs: ["AC-03b", "AC-04", "AC-05b", "AC-10", "AC-14", "AC-15", "AC-15c", "AC-16"]
 files_hint: ["src-tauri/src/undo/checks.rs", "src-tauri/src/undo/mod.rs"]
 owner: "Jhoan Moreno"
 estimate: "M"
-status: "todo"
+status: "done"
 ---
 
 # T2 — Implement the ordered safety chain as a pure function
