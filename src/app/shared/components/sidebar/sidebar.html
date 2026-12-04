@@ -215,6 +215,32 @@
               </span>
               <span class="min-w-0 flex-1 truncate">{{ node.label }}</span>
             }
+
+            @case ('group') {
+              <span class="w-3.5 shrink-0" aria-hidden="true"></span>
+              <span>{{ node.label }}</span>
+            }
+
+            @case ('saved-discard') {
+              <span class="w-3.5 shrink-0" aria-hidden="true"></span>
+              <ng-icon
+                name="lucideArchive"
+                size="14px"
+                class="shrink-0 text-[var(--app-text-muted)]"
+                aria-hidden="true"
+              />
+              <span class="min-w-0 flex-1 truncate">{{ node.label }}</span>
+              <span class="shrink-0 text-y-xs text-[var(--app-text-faint)]">
+                {{ node.when }}
+              </span>
+            }
+
+            @case ('note') {
+              <span class="w-3.5 shrink-0" aria-hidden="true"></span>
+              <span class="min-w-0 flex-1 truncate text-[var(--app-text-muted)]">
+                {{ node.label }}
+              </span>
+            }
           }
         </div>
       </ng-container>

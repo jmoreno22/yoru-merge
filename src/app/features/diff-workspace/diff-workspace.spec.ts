@@ -264,7 +264,9 @@ describe('Diff workspace on a commit file', () => {
 
     const staging = bench.stub.calls
       .map((call) => call.command)
-      .filter((command) => /stage_hunks|apply_patch|discard/.test(command));
+      .filter((command) => /stage_hunks|apply_patch|discard/.test(command))
+      // The refs panel reads the saved discards on open; reading stages nothing.
+      .filter((command) => command !== 'list_saved_discards');
 
     expect(staging).toEqual([]);
   });

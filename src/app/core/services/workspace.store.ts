@@ -62,6 +62,7 @@ function repoStateDefaults() {
     undoKind: null as OperationKind | null,
     redoKind: null as OperationKind | null,
     savedDiscards: [] as SavedDiscardInfo[],
+    savedDiscardsFailed: false,
 
     /** Shared scroll position between commit list and branch graph. */
     listScrollTop: 0,
@@ -203,6 +204,7 @@ export class RepoState {
   readonly undoKind = this.fields.undoKind;
   readonly redoKind = this.fields.redoKind;
   readonly savedDiscards = this.fields.savedDiscards;
+  readonly savedDiscardsFailed = this.fields.savedDiscardsFailed;
 
   // ── selection & diff ──────────────────────────────────────────────────
   readonly listScrollTop = this.fields.listScrollTop;

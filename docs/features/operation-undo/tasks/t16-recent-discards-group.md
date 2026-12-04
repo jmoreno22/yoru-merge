@@ -7,7 +7,7 @@ acs: ["AC-11", "AC-12", "AC-13"]
 files_hint: ["src/app/shared/components/sidebar/refs-tree.ts", "src/app/shared/components/sidebar/refs-menus.ts", "src/app/shared/components/sidebar/refs-actions.service.ts"]
 owner: "Jhoan Moreno"
 estimate: "M"
-status: "todo"
+status: "done"
 ---
 
 # T16 — Add the Recent discards group to the Stashes section

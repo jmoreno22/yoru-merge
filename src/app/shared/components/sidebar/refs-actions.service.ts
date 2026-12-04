@@ -5,8 +5,9 @@ import {
   Injectable,
   inject,
 } from '@angular/core';
-import type { RefInfo } from '../../../core/models';
+import type { RefInfo, SavedDiscardInfo } from '../../../core/models';
 import { CurrentRepoService } from '../../../core/services/current-repo.service';
+import { TauriGitService } from '../../../core/services/tauri-git.service';
 import { ToastService } from '../../../core/services/toast.service';
 import {
   branchUrl,
@@ -31,6 +32,7 @@ import {
   localBranchMenu,
   type RefsMenuContext,
   remoteBranchMenu,
+  savedDiscardMenu,
   stashMenu,
   tagMenu,
 } from './refs-menus';
@@ -38,6 +40,7 @@ import {
   nodeForRef,
   type RefsBranchNode,
   type RefsNode,
+  type RefsSavedDiscardNode,
   type RefsStashNode,
   type RefsTagNode,
   remoteOf,
@@ -51,6 +54,7 @@ import {
 @Injectable({ providedIn: 'root' })
 export class RefsActions {
   private readonly repo = inject(CurrentRepoService);
+  private readonly git = inject(TauriGitService);
   private readonly menu = inject(ContextMenuService);
   private readonly dialogs = inject(DialogsService);
   private readonly flow = inject(CheckoutFlow);
@@ -113,6 +117,9 @@ export class RefsActions {
       case 'stash':
         await this.repo.stashApplyAction(node.stash.index, false);
         break;
+      case 'saved-discard':
+        await this.showSavedDiscard(node.discard.id);
+        break;
       default:
         break;
     }
@@ -133,6 +140,26 @@ export class RefsActions {
       default:
         break;
     }
+  }
+
+  async showSavedDiscard(_id: string): Promise<void> {}
+
+  /** Reads the active repository's saved discards into its tab state. */
+  async loadSavedDiscards(): Promise<void> {
+    const path = this.repo.repo()?.path;
+    if (!path) return;
+    let discards: SavedDiscardInfo[];
+    try {
+      discards = await this.git.listSavedDiscards(path);
+    } catch {
+      if (this.repo.repo()?.path !== path) return;
+      this.repo.savedDiscardsFailed.set(true);
+      return;
+    }
+    // The user may have switched tab while the list was on its way.
+    if (this.repo.repo()?.path !== path) return;
+    this.repo.savedDiscardsFailed.set(false);
+    this.repo.savedDiscards.set(discards);
   }
 
   /** Delete key. */
@@ -213,6 +240,8 @@ export class RefsActions {
         return tagMenu(node.tag, this.menuContext());
       case 'stash':
         return stashMenu(node.stash);
+      case 'saved-discard':
+        return savedDiscardMenu();
       default:
         return [];
     }
@@ -228,6 +257,8 @@ export class RefsActions {
         return this.runTag(node, choice);
       case 'stash':
         return this.runStash(node, choice);
+      case 'saved-discard':
+        return this.runSavedDiscard(node, choice);
       default:
         return Promise.resolve();
     }
@@ -530,6 +561,41 @@ export class RefsActions {
       confirmLabel: 'Drop stash',
     });
     if (confirmed) await this.repo.stashDropAction(node.stash.index);
+  }
+
+  // ── saved discards ──────────────────────────────────────────────────────
+
+  private async runSavedDiscard(
+    node: RefsSavedDiscardNode,
+    choice: string,
+  ): Promise<void> {
+    const { id, file_count: fileCount } = node.discard;
+    switch (choice) {
+      case 'show':
+        await this.showSavedDiscard(id);
+        break;
+      case 'restore':
+        await this.repo.restoreSavedDiscardAction(id, fileCount);
+        await this.loadSavedDiscards();
+        break;
+      case 'delete':
+        await this.deleteSavedDiscard(id, fileCount);
+        break;
+      default:
+        break;
+    }
+  }
+
+  private async deleteSavedDiscard(id: string, fileCount: number): Promise<void> {
+    const files = fileCount === 1 ? 'Its 1 file is' : `Its ${fileCount} files are`;
+    const confirmed = await this.confirmDanger({
+      title: 'Delete this saved discard?',
+      body: `${files} removed from disk and can't be restored.`,
+      confirmLabel: 'Delete now',
+    });
+    if (!confirmed) return;
+    await this.repo.deleteSavedDiscardAction(id);
+    await this.loadSavedDiscards();
   }
 
   // ── shared helpers ──────────────────────────────────────────────────────

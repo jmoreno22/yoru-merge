@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { BranchInfo } from '../../../core/models';
-import { catchUpBlocker, type RefsMenuContext, remoteBranchMenu } from './refs-menus';
+import {
+  catchUpBlocker,
+  type RefsMenuContext,
+  remoteBranchMenu,
+  savedDiscardMenu,
+} from './refs-menus';
 
 function branch(name: string, overrides: Partial<BranchInfo> = {}): BranchInfo {
   return {
@@ -86,5 +91,23 @@ describe('remoteBranchMenu', () => {
       disabledReason: 'There is no local develop yet',
     });
     expect(item(menu, 'checkout-tracking').tone).toBe('primary');
+  });
+});
+
+describe('savedDiscardMenu (SCR-07 row menu)', () => {
+  it('offers Show diff, Restore and Delete now… in that order', () => {
+    expect(savedDiscardMenu().map((item) => [item.id, item.label])).toEqual([
+      ['show', 'Show diff'],
+      ['restore', 'Restore'],
+      ['delete', 'Delete now…'],
+    ]);
+  });
+
+  it('marks Delete now… as the one danger item', () => {
+    const tones = savedDiscardMenu().map((item) => item.tone);
+    expect(tones.filter((tone) => tone === 'danger')).toHaveLength(1);
+    expect(savedDiscardMenu().find((item) => item.id === 'delete')?.tone).toBe(
+      'danger',
+    );
   });
 });

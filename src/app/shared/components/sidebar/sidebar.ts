@@ -5,8 +5,10 @@ import {
   Component,
   computed,
   ElementRef,
+  effect,
   inject,
   signal,
+  untracked,
   viewChild,
 } from '@angular/core';
 import { NgIcon } from '@ng-icons/core';
@@ -82,6 +84,8 @@ export class Sidebar {
       filter: this.filter(),
       collapsed: this.prefs.sidebarSections(),
       perRemoteFolders: this.prefs.showRemoteBranchesPerRemote(),
+      savedDiscards: this.service.savedDiscards(),
+      savedDiscardsFailed: this.service.savedDiscardsFailed(),
     }),
   );
 
@@ -98,6 +102,12 @@ export class Sidebar {
   );
 
   constructor() {
+    // Runs again on every tab switch because the open repository's path changes.
+    effect(() => {
+      if (this.service.repo()?.path)
+        untracked(() => void this.actions.loadSavedDiscards());
+    });
+
     afterRenderEffect(() => {
       const request = this.focusRequest();
       if (!request || request.seq === this.lastFocusSeq) return;

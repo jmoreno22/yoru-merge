@@ -202,6 +202,10 @@ export class CurrentRepoService {
   readonly stashes = this.proxyWritable((state) => state.stashes);
   readonly stashBusy = this.proxyWritable((state) => state.stashBusy);
   readonly stashError = this.proxyWritable((state) => state.stashError);
+  readonly savedDiscards = this.proxyWritable((state) => state.savedDiscards);
+  readonly savedDiscardsFailed = this.proxyWritable(
+    (state) => state.savedDiscardsFailed,
+  );
 
   // ── blame / file history ───────────────────────────────────────────────
   readonly blameLines = this.proxyWritable((state) => state.blameLines);

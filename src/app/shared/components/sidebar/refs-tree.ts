@@ -1,12 +1,19 @@
 import type {
   BranchInfo,
   BranchList,
+  DiscardOperation,
   RefInfo,
+  SavedDiscardInfo,
   StashEntry,
   TagInfo,
 } from '../../../core/models';
 import type { DragPayload } from '../../../core/services/drag-payload.service';
-import { fuzzyMatch, groupByPrefix } from '../../../core/utils';
+import {
+  absoluteTime,
+  fuzzyMatch,
+  groupByPrefix,
+  relativeTime,
+} from '../../../core/utils';
 
 export type RefsSectionId = 'local' | 'remote' | 'tags' | 'stashes';
 
@@ -71,12 +78,35 @@ export interface RefsStashNode extends RefsNodeBase {
   readonly label: string;
 }
 
+/** Heading of the Recent discards group; not interactive. */
+export interface RefsGroupNode extends RefsNodeBase {
+  readonly kind: 'group';
+  readonly label: string;
+}
+
+export interface RefsSavedDiscardNode extends RefsNodeBase {
+  readonly kind: 'saved-discard';
+  readonly discard: SavedDiscardInfo;
+  readonly label: string;
+  /** Resolved when the tree is built, so it refreshes with the next rebuild. */
+  readonly when: string;
+}
+
+/** A muted one-line message in place of rows. */
+export interface RefsNoteNode extends RefsNodeBase {
+  readonly kind: 'note';
+  readonly label: string;
+}
+
 export type RefsNode =
   | RefsSectionNode
   | RefsFolderNode
   | RefsBranchNode
   | RefsTagNode
-  | RefsStashNode;
+  | RefsStashNode
+  | RefsGroupNode
+  | RefsSavedDiscardNode
+  | RefsNoteNode;
 
 export interface RefsTreeInput {
   readonly branches: BranchList | null;
@@ -88,6 +118,9 @@ export interface RefsTreeInput {
   readonly collapsed: Readonly<Record<string, boolean>>;
   /** Pref `showRemoteBranchesPerRemote`: one folder per remote. */
   readonly perRemoteFolders: boolean;
+  readonly savedDiscards?: readonly SavedDiscardInfo[];
+  /** `list_saved_discards` failed: the group shows one muted line instead. */
+  readonly savedDiscardsFailed?: boolean;
 }
 
 const SECTION_LABELS: Readonly<Record<RefsSectionId, string>> = {
@@ -121,6 +154,20 @@ const LEAF_CLASS = `${ROW_BASE} h-[var(--ref-row-h)] gap-1.5 pr-2 font-mono text
 
 // Weight, not colour: the marker icon and `aria-current` carry the state too.
 const CURRENT_LEAF_CLASS = `${ROW_BASE} is-current h-[var(--ref-row-h)] gap-1.5 pr-2 font-mono text-y-md font-semibold text-accent-ink`;
+
+const SAVED_DISCARDS_LABEL = 'Recent discards';
+const SAVED_DISCARDS_ERROR = "Couldn't read saved discards";
+
+const GROUP_CLASS = `${ROW_BASE} h-[var(--ref-row-h)] gap-1.5 pr-2 font-mono text-y-xs font-bold uppercase tracking-[0.12em] text-[var(--app-text-muted)]`;
+
+const DISCARD_WORDS: Readonly<Record<DiscardOperation, string>> = {
+  discard_file: 'discard',
+  discard_hunk: 'discard',
+  discard_lines: 'discard',
+  discard_all: 'discard',
+  hard_reset: 'hard reset',
+  forced_checkout: 'forced checkout',
+};
 
 function indentOf(level: number): number {
   return 8 + level * INDENT_PX;
@@ -173,7 +220,13 @@ export function buildRefsTree(input: RefsTreeInput): RefsNode[] {
     !filtering || fuzzyMatch(query, text) !== null;
 
   const sections: Draft[] = [];
-  const push = (section: RefsSectionId, children: readonly Draft[]): void => {
+  // `extra` rows join the section without counting toward it or keeping it
+  // alive while a filter is active: they are not what the filter searches.
+  const push = (
+    section: RefsSectionId,
+    children: readonly Draft[],
+    extra: readonly Draft[] = [],
+  ): void => {
     // While filtering, a section with nothing left is noise rather than context.
     if (filtering && children.length === 0) return;
     const expanded = sectionExpanded(input, section, filtering);
@@ -197,14 +250,14 @@ export function buildRefsTree(input: RefsTreeInput): RefsNode[] {
         count,
       }),
       expanded,
-      children,
+      children: [...children, ...extra],
     });
   };
 
   push('local', localDrafts(input, keep, filtering));
   push('remote', remoteDrafts(input, keep, filtering));
   push('tags', tagDrafts(input, keep));
-  push('stashes', stashDrafts(input, keep));
+  push('stashes', stashDrafts(input, keep), savedDiscardDrafts(input));
 
   const nodes: RefsNode[] = [];
   flatten(sections, nodes);
@@ -464,6 +517,74 @@ function stashDrafts(input: RefsTreeInput, keep: (text: string) => boolean): Dra
     }));
 }
 
+function savedDiscardDrafts(input: RefsTreeInput): Draft[] {
+  const discards = input.savedDiscards ?? [];
+  const failed = input.savedDiscardsFailed === true;
+  if (discards.length === 0 && !failed) return [];
+
+  const leaf = (node: (posInSet: number, setSize: number) => RefsNode): Draft => ({
+    build: node,
+    expanded: false,
+    children: [],
+  });
+  const base = {
+    level: 1,
+    expandable: false,
+    expanded: false,
+    indent: indentOf(1),
+    rowClass: LEAF_CLASS,
+    payload: null,
+  } as const;
+
+  const drafts: Draft[] = [
+    leaf((posInSet, setSize) => ({
+      ...base,
+      kind: 'group',
+      id: 'group:saved-discards',
+      posInSet,
+      setSize,
+      title: SAVED_DISCARDS_LABEL,
+      label: SAVED_DISCARDS_LABEL,
+      rowClass: GROUP_CLASS,
+    })),
+  ];
+  if (failed) {
+    drafts.push(
+      leaf((posInSet, setSize) => ({
+        ...base,
+        kind: 'note',
+        id: 'note:saved-discards-error',
+        posInSet,
+        setSize,
+        title: SAVED_DISCARDS_ERROR,
+        label: SAVED_DISCARDS_ERROR,
+      })),
+    );
+    return drafts;
+  }
+
+  const newestFirst = [...discards].sort(
+    (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at),
+  );
+  for (const discard of newestFirst) {
+    const label = savedDiscardLabel(discard);
+    drafts.push(
+      leaf((posInSet, setSize) => ({
+        ...base,
+        kind: 'saved-discard',
+        id: `saved-discard:${discard.id}`,
+        posInSet,
+        setSize,
+        title: `${label} · ${absoluteTime(discard.created_at)}`,
+        discard,
+        label,
+        when: relativeTime(discard.created_at),
+      })),
+    );
+  }
+  return drafts;
+}
+
 /**
  * The sidebar node for a ref a commit row shows, so the history opens the very
  * menu the sidebar does. `null` for a ref the listings do not hold: a detached
@@ -514,4 +635,10 @@ export function stashLabel(message: string): string {
   const colon = message.indexOf(':');
   if (colon === -1 || colon === message.length - 1) return message;
   return message.slice(colon + 1).trim();
+}
+
+/** "<n> files · <operation word>", singular for one file. */
+export function savedDiscardLabel(info: SavedDiscardInfo): string {
+  const noun = info.file_count === 1 ? 'file' : 'files';
+  return `${info.file_count} ${noun} · ${DISCARD_WORDS[info.operation]}`;
 }

@@ -1,11 +1,19 @@
 import { describe, expect, it } from 'vitest';
-import type { BranchInfo, BranchList, StashEntry, TagInfo } from '../../../core/models';
+import type {
+  BranchInfo,
+  BranchList,
+  SavedDiscardInfo,
+  StashEntry,
+  TagInfo,
+} from '../../../core/models';
+import { absoluteTime } from '../../../core/utils';
 import {
   buildRefsTree,
   nodeForRef,
   type RefsNode,
   type RefsTreeInput,
   remoteOf,
+  savedDiscardLabel,
   shortRemoteName,
   stashLabel,
 } from './refs-tree';
@@ -346,5 +354,127 @@ describe('nodeForRef', () => {
       nodeForRef({ name: 'feat/new', ref_type: 'branch' }, branches, tags),
     ).toBeNull();
     expect(nodeForRef({ name: 'main', ref_type: 'branch' }, null, tags)).toBeNull();
+  });
+});
+
+function discard(
+  id: string,
+  createdAt: string,
+  overrides: Partial<SavedDiscardInfo> = {},
+): SavedDiscardInfo {
+  return {
+    id,
+    created_at: createdAt,
+    operation: 'discard_all',
+    file_count: 3,
+    ...overrides,
+  };
+}
+
+const OPEN_STASHES = { stashes: false };
+
+describe('buildRefsTree saved discards (AC-11, SCR-07)', () => {
+  it('lists the group below the stash rows, newest first', () => {
+    const nodes = tree({
+      collapsed: OPEN_STASHES,
+      savedDiscards: [
+        discard('old', '2026-12-02T10:00:00Z'),
+        discard('new', '2026-12-04T10:00:00Z'),
+        discard('mid', '2026-12-03T10:00:00Z'),
+      ],
+    });
+    const all = ids(nodes);
+    expect(all.slice(all.indexOf('stash:0'))).toEqual([
+      'stash:0',
+      'group:saved-discards',
+      'saved-discard:new',
+      'saved-discard:mid',
+      'saved-discard:old',
+    ]);
+    expect(nodes.find((n) => n.id === 'group:saved-discards')).toMatchObject({
+      kind: 'group',
+      label: 'Recent discards',
+    });
+  });
+
+  it('gives a row its count and operation word, with the exact date as tooltip', () => {
+    const created = '2026-12-04T10:15:30Z';
+    const nodes = tree({
+      collapsed: OPEN_STASHES,
+      savedDiscards: [
+        discard('a', created, { file_count: 1, operation: 'hard_reset' }),
+      ],
+    });
+    const row = nodes.find((n) => n.id === 'saved-discard:a');
+    expect(row).toMatchObject({
+      kind: 'saved-discard',
+      label: '1 file · hard reset',
+      level: 1,
+      expandable: false,
+      payload: null,
+    });
+    expect(row?.title).toContain(absoluteTime(created));
+  });
+
+  it('hides the group when there is nothing saved', () => {
+    const nodes = tree({ collapsed: OPEN_STASHES, savedDiscards: [] });
+    expect(ids(nodes).filter((id) => id.includes('saved-discard'))).toEqual([]);
+    expect(ids(nodes)).not.toContain('group:saved-discards');
+  });
+
+  it('shows one muted error line instead of rows when the list failed', () => {
+    const nodes = tree({
+      collapsed: OPEN_STASHES,
+      savedDiscards: [],
+      savedDiscardsFailed: true,
+    });
+    const all = ids(nodes);
+    expect(all.slice(all.indexOf('stash:0') + 1)).toEqual([
+      'group:saved-discards',
+      'note:saved-discards-error',
+    ]);
+    expect(nodes.find((n) => n.id === 'note:saved-discards-error')).toMatchObject({
+      kind: 'note',
+      label: "Couldn't read saved discards",
+    });
+  });
+
+  it('keeps the group out of a collapsed Stashes section', () => {
+    const nodes = tree({
+      collapsed: { stashes: true },
+      savedDiscards: [discard('a', '2026-12-04T10:00:00Z')],
+    });
+    expect(ids(nodes)).not.toContain('group:saved-discards');
+  });
+});
+
+describe('savedDiscardLabel', () => {
+  it.each([
+    [
+      discard('a', 'x', { file_count: 3, operation: 'discard_all' }),
+      '3 files · discard',
+    ],
+    [
+      discard('a', 'x', { file_count: 1, operation: 'hard_reset' }),
+      '1 file · hard reset',
+    ],
+    [
+      discard('a', 'x', { file_count: 2, operation: 'forced_checkout' }),
+      '2 files · forced checkout',
+    ],
+    [
+      discard('a', 'x', { file_count: 1, operation: 'discard_file' }),
+      '1 file · discard',
+    ],
+    [
+      discard('a', 'x', { file_count: 1, operation: 'discard_hunk' }),
+      '1 file · discard',
+    ],
+    [
+      discard('a', 'x', { file_count: 1, operation: 'discard_lines' }),
+      '1 file · discard',
+    ],
+  ])('reads %o as "%s"', (info, label) => {
+    expect(savedDiscardLabel(info)).toBe(label);
   });
 });

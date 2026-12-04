@@ -355,3 +355,17 @@ export function stashMenu(stash: StashEntry): MenuItem[] {
     },
   ];
 }
+
+export function savedDiscardMenu(): MenuItem[] {
+  return [
+    { id: 'show', label: 'Show diff', icon: 'lucideFileDiff' },
+    { id: 'restore', label: 'Restore', icon: 'lucideUndo2', tone: 'primary' },
+    {
+      id: 'delete',
+      label: 'Delete now…',
+      icon: 'lucideTrash2',
+      tone: 'danger',
+      separatorBefore: true,
+    },
+  ];
+}
