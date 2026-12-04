@@ -119,7 +119,7 @@ pub struct NotRecoverableFile {
 }
 
 #[serde(rename_all = "snake_case")]
-pub enum NotRecoverableReason { FileTooLarge, DiscardTooLarge }  // > 50 MB / beyond 500 MB total
+pub enum NotRecoverableReason { FileTooLarge, DiscardTooLarge, UnsupportedName, NotRegularFile }  // > 50 MB / beyond 500 MB total / name not valid UTF-8 (SAD §11) / symlink or other non-regular file
 
 pub struct SavedDiscardInfo {
     pub id: String,                       // "20261204T101530Z-01"

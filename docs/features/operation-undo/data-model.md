@@ -108,8 +108,9 @@ No persisted id: entries are addressed by stack position (SAD §8 ID strategy).
 
 ### Aggregate 2 — `SavedDiscard` (on disk, root)
 
-Folder `<git-dir>/yoru-merge/discards/<id>/` = one raw copy per kept file at its
-repo-relative path + `manifest.json`. Written as `<id>.partial`, flushed, renamed
+Folder `<git-dir>/yoru-merge/discards/<id>/` = one raw copy per kept file at
+`files/<repo-relative path>` + `manifest.json` (copies live under `files/` so a
+repository file named `manifest.json` cannot collide with the manifest). Written as `<id>.partial`, flushed, renamed
 to `<id>` before git touches the working tree (AC-08).
 
 `manifest.json`:
@@ -126,12 +127,13 @@ to `<id>` before git touches the working tree (AC-08).
 
 | Field | JSON type | Constraints | Notes |
 |---|---|---|---|
-| `path` | string | repo-relative, forward slashes; re-validated and must resolve inside the worktree before any write (SAD §8 Validation) | also the copy's location inside the folder |
+| `path` | string | repo-relative, forward slashes; re-validated and must resolve inside the worktree before any write (SAD §8 Validation) | the copy lives at `files/<path>` inside the folder |
 | `tracked` | bool | — | |
 | `executable` | bool | — | reapplied on restore where the file system carries it |
-| `size` | number (bytes) | — | drives the limits below |
+| `size` | number (bytes) | `0` when `deleted` | drives the limits below |
+| `deleted` | bool | — | a tracked file the working tree had deleted: no copy; restore deletes it again so the tree ends as before the discard (AC-07) |
 | `post_fingerprint` | string \| null | `null` = the discard removed the file | restore/undo refuse unless every file still matches (AC-10) |
-| `kept` | bool | `false` when `size > 50 MB` or the 500 MB per-discard total is exceeded (largest first) | not-kept files have no copy and are named in the confirm prompt (AC-09) |
+| `kept` | bool | `false` when `size > 50 MB`, the 500 MB per-discard total is exceeded (largest first), the name is not valid UTF-8, or the entry is not a regular file (symlink, directory) | not-kept files have no copy and are named in the confirm prompt with their `NotRecoverableReason` (AC-09) |
 
 Privacy (spec §6.1): the manifest holds paths, sizes and fingerprints, never
 content. Delete and expiry remove the whole folder recursively (AC-13).

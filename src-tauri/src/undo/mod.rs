@@ -1,4 +1,5 @@
 pub mod checks;
+pub mod discards;
 pub mod entry;
 pub mod observe;
 pub use entry::*;

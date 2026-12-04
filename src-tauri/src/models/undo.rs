@@ -83,6 +83,8 @@ pub struct NotRecoverableFile {
 pub enum NotRecoverableReason {
     FileTooLarge,
     DiscardTooLarge,
+    UnsupportedName,
+    NotRegularFile,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

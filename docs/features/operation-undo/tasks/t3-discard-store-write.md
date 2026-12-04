@@ -7,7 +7,7 @@ acs: ["AC-08", "AC-09"]
 files_hint: ["src-tauri/src/undo/discards.rs", "src-tauri/src/commands/git.rs"]
 owner: "Jhoan Moreno"
 estimate: "M"
-status: "todo"
+status: "done"
 ---
 
 # T3 — Write saved discards all-or-nothing with the recoverable limits

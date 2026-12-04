@@ -322,6 +322,21 @@ pub fn validate_pathspec(file: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Saved discard id: `YYYYMMDDTHHMMSSZ-NN`, and nothing that could leave the discards folder.
+pub fn validate_discard_id(id: &str) -> Result<(), String> {
+    const SHAPE: &[u8; 19] = b"ddddddddTddddddZ-dd";
+    let shaped = id.len() == SHAPE.len()
+        && id.bytes().zip(SHAPE).all(|(b, s)| match s {
+            b'd' => b.is_ascii_digit(),
+            _ => b == *s,
+        });
+    if shaped {
+        Ok(())
+    } else {
+        Err("invalid saved discard id".into())
+    }
+}
+
 /// Branch / tag / remote-branch name. Mirrors the parts of
 /// `git check-ref-format` that matter for safety; unicode is allowed.
 pub fn validate_ref(name: &str) -> Result<(), String> {
@@ -613,6 +628,43 @@ mod tests {
             .run()
             .unwrap_err();
         assert!(err.contains("definitely-not-a-git-command"));
+    }
+
+    #[test]
+    fn discard_id_accepts_the_timestamp_and_counter_format() {
+        assert!(validate_discard_id("20261204T101530Z-01").is_ok());
+        assert!(validate_discard_id("20261204T101530Z-12").is_ok());
+    }
+
+    #[test]
+    fn discard_id_rejects_option_injection_nul_separators_and_traversal() {
+        for bad in [
+            "",
+            "-20261204T101530Z-01",
+            "-rf",
+            "20261204T101530Z-01\0",
+            "../20261204T101530Z-01",
+            "20261204T101530Z-01/..",
+            "a/b",
+            "a\\b",
+            "..",
+            "20261204T101530Z-01/x",
+            "20261204T101530Z-01\\x",
+        ] {
+            assert!(validate_discard_id(bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn discard_id_rejects_a_well_formed_looking_but_wrong_shape() {
+        for bad in [
+            "20261204T101530Z",
+            "20261204T101530Z-1",
+            "2026-12-04T10:15:30Z-01",
+            "latest",
+        ] {
+            assert!(validate_discard_id(bad).is_err(), "accepted {bad:?}");
+        }
     }
 
     #[test]
