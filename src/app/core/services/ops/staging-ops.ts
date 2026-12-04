@@ -4,6 +4,7 @@ import type { PatchApplyFlags } from '../../utils/patch-builder';
 import type { RepoState } from '../workspace.store';
 import { OpsRunner } from './ops-runner';
 import { RepoOps } from './repo-ops';
+import { UndoOps } from './undo-ops';
 
 /**
  * A discard restores tracked paths from the index and removes untracked ones:
@@ -27,6 +28,7 @@ export interface CommitOptions {
 export class StagingOps {
   private readonly ops = inject(OpsRunner);
   private readonly repoOps = inject(RepoOps);
+  private readonly undoOps = inject(UndoOps);
 
   async stageFiles(state: RepoState, files: readonly string[]): Promise<void> {
     const repo = state.repo();
@@ -97,7 +99,18 @@ export class StagingOps {
         return true;
       },
       false,
-      { busy: [state.stagingBusy], failure: 'Could not apply the change' },
+      {
+        busy: [state.stagingBusy],
+        failure: 'Could not apply the change',
+        // Only a reverse patch on the working tree discards; staging and
+        // unstaging are not recorded.
+        ...(flags.reverse && !flags.cached
+          ? {
+              success: 'Discarded the selected changes',
+              undo: () => this.undoOps.undo(state),
+            }
+          : {}),
+      },
     );
   }
 
@@ -112,7 +125,15 @@ export class StagingOps {
         return discarded;
       },
       [],
-      { busy: [state.stagingBusy], failure: 'Discard failed' },
+      {
+        busy: [state.stagingBusy],
+        failure: 'Discard failed',
+        success:
+          files.length === 1
+            ? `Discarded ${files[0]}`
+            : `Discarded ${files.length} files`,
+        undo: () => this.undoOps.undo(state),
+      },
     );
   }
 

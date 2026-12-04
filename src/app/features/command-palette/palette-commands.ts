@@ -38,6 +38,7 @@ function nextPalette(current: string): string {
 }
 
 export type PaletteGroup =
+  | 'Edit'
   | 'Repository'
   | 'Remote'
   | 'Branch'
@@ -93,7 +94,32 @@ export function buildPaletteCommands(ctx: PaletteContext): PaletteCommand[] {
   const isOpen = (): boolean => repo.isOpen();
   const hasSelection = (): boolean => repo.selectedCommitSha() !== null;
 
+  const undoLabel = repo.undoLabel();
+  const redoLabel = repo.redoLabel();
+
   return [
+    // ── Edit ─────────────────────────────────────────────────────────────
+    {
+      id: 'edit.undo',
+      label: undoLabel ? `Undo: ${undoLabel}` : 'Undo — nothing to undo',
+      group: 'Edit',
+      icon: 'lucideUndo2',
+      shortcutId: 'edit.undo',
+      run: () => {
+        if (undoLabel) void repo.undoAction();
+      },
+    },
+    {
+      id: 'edit.redo',
+      label: redoLabel ? `Redo: ${redoLabel}` : 'Redo — nothing to redo',
+      group: 'Edit',
+      icon: 'lucideRedo2',
+      shortcutId: 'edit.redo',
+      run: () => {
+        if (redoLabel) void repo.redoAction();
+      },
+    },
+
     // ── Repository ───────────────────────────────────────────────────────
     {
       id: 'repo.open',

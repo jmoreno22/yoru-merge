@@ -4,6 +4,7 @@ import { AUTH_REQUIRED_TOAST } from '../git-auth-error';
 import type { RepoState } from '../workspace.store';
 import { OpsRunner } from './ops-runner';
 import { RepoOps } from './repo-ops';
+import { UndoOps } from './undo-ops';
 
 export interface CheckoutOptions {
   /** Create a local branch tracking the given remote branch. */
@@ -23,6 +24,7 @@ export interface CreateBranchOptions {
 export class BranchOps {
   private readonly ops = inject(OpsRunner);
   private readonly repoOps = inject(RepoOps);
+  private readonly undoOps = inject(UndoOps);
 
   /**
    * Switches to `name`.
@@ -98,6 +100,7 @@ export class BranchOps {
       options.checkout ? `Created and checked out ${name}.` : `Created ${name}.`,
       'Could not create the branch',
       options.checkout,
+      true,
     );
   }
 
@@ -109,6 +112,8 @@ export class BranchOps {
       () => this.ops.git.deleteBranch(repo.path, name, force),
       `Deleted ${name}.`,
       'Could not delete the branch',
+      false,
+      true,
     );
   }
 
@@ -120,6 +125,8 @@ export class BranchOps {
       () => this.ops.git.renameBranch(repo.path, oldName, newName),
       `Renamed ${oldName} to ${newName}.`,
       'Could not rename the branch',
+      false,
+      true,
     );
   }
 
@@ -239,6 +246,8 @@ export class BranchOps {
       () => this.ops.git.deleteTag(repo.path, name),
       `Deleted tag ${name}.`,
       'Could not delete the tag',
+      false,
+      true,
     );
   }
 
@@ -280,6 +289,7 @@ export class BranchOps {
     success: string,
     failure: string,
     headMayMove = false,
+    undoable = false,
   ): Promise<boolean> {
     const result = await this.ops.run(
       async () => {
@@ -292,7 +302,12 @@ export class BranchOps {
         return true;
       },
       false,
-      { busy: [state.branchBusy], failure, success },
+      {
+        busy: [state.branchBusy],
+        failure,
+        success,
+        undo: undoable ? () => this.undoOps.undo(state) : undefined,
+      },
     );
     return result;
   }

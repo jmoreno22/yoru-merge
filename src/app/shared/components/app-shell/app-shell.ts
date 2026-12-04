@@ -7,6 +7,7 @@ import { watchStartupSplash } from '../../../core/services/startup-splash';
 import { ThemeService } from '../../../core/services/theme.service';
 import { WorkspaceStore } from '../../../core/services/workspace.store';
 import { DialogHost } from '../../../features/dialogs/dialog-host';
+import { DialogsService } from '../../../features/dialogs/dialogs.service';
 import { SettingsDialogService } from '../../../features/settings/settings-dialog.service';
 import { KeyboardShortcutsService, YoruToastHost } from '../../ui';
 import { DropActionMenu } from '../drop-action-menu/drop-action-menu';
@@ -49,6 +50,7 @@ export class AppShell {
   private readonly settings = inject(SettingsDialogService);
   private readonly theme = inject(ThemeService);
   private readonly shortcuts = inject(KeyboardShortcutsService);
+  private readonly dialogs = inject(DialogsService);
 
   constructor() {
     watchStartupSplash();
@@ -89,6 +91,20 @@ export class AppShell {
           this.prefs.setUiFontSize(DEFAULT_PREFERENCES.uiFontSize);
           this.prefs.setMonoFontSize(DEFAULT_PREFERENCES.monoFontSize);
         },
+      }),
+      this.shortcuts.register({
+        id: 'edit.undo',
+        combo: 'mod+z',
+        label: 'Undo last operation',
+        when: () => this.repo.isOpen() && !this.dialogs.anyOpen(),
+        run: () => void this.repo.undoAction(),
+      }),
+      this.shortcuts.register({
+        id: 'edit.redo',
+        combo: 'mod+y',
+        label: 'Redo last undone operation',
+        when: () => this.repo.isOpen() && !this.dialogs.anyOpen(),
+        run: () => void this.repo.redoAction(),
       }),
       this.shortcuts.register({
         id: 'view.zen',

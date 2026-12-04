@@ -5,6 +5,7 @@ import type { RepoState } from '../workspace.store';
 import { OpsRunner } from './ops-runner';
 import { describeFiles } from './remote-ops';
 import { RepoOps } from './repo-ops';
+import { UndoOps } from './undo-ops';
 
 export interface MergeOptions {
   /** Stage the merge result without creating a commit. */
@@ -18,6 +19,7 @@ export interface MergeOptions {
 export class MergeOps {
   private readonly ops = inject(OpsRunner);
   private readonly repoOps = inject(RepoOps);
+  private readonly undoOps = inject(UndoOps);
 
   async merge(
     state: RepoState,
@@ -42,15 +44,16 @@ export class MergeOps {
       },
     );
     if (!result) return null;
+    const undo = () => this.undoOps.undo(state);
     switch (result.kind) {
       case 'up_to_date':
         this.ops.toast.info(`${branch} is already merged.`);
         break;
       case 'fast_forward':
-        this.ops.toast.success(`Fast-forwarded to ${branch}.`);
+        this.ops.succeed(`Fast-forwarded to ${branch}.`, undo);
         break;
       case 'success':
-        this.ops.toast.success(`Merged ${branch}.`);
+        this.ops.succeed(`Merged ${branch}.`, undo);
         break;
       case 'squashed':
         this.ops.toast.success(`Squashed ${branch} into the index.`);

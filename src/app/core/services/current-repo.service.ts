@@ -146,6 +146,10 @@ export class CurrentRepoService {
   /** Merge/rebase/cherry-pick/revert/bisect state reported by git. */
   readonly repoState = this.proxyWritable((state) => state.repoState);
 
+  /** Names the operation Undo / Redo would act on; `null` when a stack is empty. */
+  readonly undoLabel = this.proxySignal((state) => state.undoLabel);
+  readonly redoLabel = this.proxySignal((state) => state.redoLabel);
+
   /** Shared scroll position between commit list and branch graph. */
   readonly listScrollTop = this.proxyWritable((state) => state.listScrollTop);
 

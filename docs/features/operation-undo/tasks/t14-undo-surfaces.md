@@ -7,7 +7,7 @@ acs: ["AC-06", "AC-18", "AC-19"]
 files_hint: ["src/app/core/services/ops/ops-runner.ts", "src/app/features/command-palette/palette-commands.ts", "src/app/shared/ui/keyboard-shortcuts.service.ts"]
 owner: "Jhoan Moreno"
 estimate: "M"
-status: "todo"
+status: "done"
 ---
 
 # T14 — Wire the toast Undo action, palette entries and Ctrl+Z / Ctrl+Y

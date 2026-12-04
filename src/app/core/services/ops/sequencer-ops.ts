@@ -13,6 +13,7 @@ import { BranchOps } from './branch-ops';
 import { OpsRunner } from './ops-runner';
 import { describeFiles } from './remote-ops';
 import { RepoOps } from './repo-ops';
+import { UndoOps } from './undo-ops';
 
 /** Every outcome shape the sequencer commands share. */
 type StepResult = SequencerResult | PatchApplyResult;
@@ -23,6 +24,7 @@ export class SequencerOps {
   private readonly ops = inject(OpsRunner);
   private readonly repoOps = inject(RepoOps);
   private readonly branchOps = inject(BranchOps);
+  private readonly undoOps = inject(UndoOps);
 
   async cherryPick(state: RepoState, sha: string): Promise<PatchApplyResult | null> {
     return this.runStep<PatchApplyResult>(
@@ -30,6 +32,7 @@ export class SequencerOps {
       (path) => this.ops.git.cherryPick(path, sha),
       `Cherry-picked ${shortSha(sha)}.`,
       'Cherry-pick failed',
+      true,
     );
   }
 
@@ -58,6 +61,7 @@ export class SequencerOps {
       (path) => this.ops.git.revertCommit(path, sha),
       `Reverted ${shortSha(sha)}.`,
       'Revert failed',
+      true,
     );
   }
 
@@ -132,7 +136,10 @@ export class SequencerOps {
     );
     if (!result) return null;
     if (result.kind === 'reset') {
-      this.ops.toast.success(`Reset to ${shortSha(sha)} (${result.mode}).`);
+      this.ops.succeed(
+        `Reset to ${shortSha(sha)} (${result.mode}).`,
+        this.undoer(state),
+      );
       await this.repoOps.refreshAll(state);
     } else {
       state.advancedOpError.set(result.message);
@@ -280,6 +287,7 @@ export class SequencerOps {
     action: (path: string) => Promise<T>,
     success: string,
     failure: string,
+    undoable = false,
   ): Promise<T | null> {
     const repo = state.repo();
     if (!repo) return null;
@@ -289,16 +297,21 @@ export class SequencerOps {
       errorSignal: state.advancedOpError,
     });
     if (!result) return null;
-    this.reportOutcome(result, success, state);
+    this.reportOutcome(result, success, state, undoable);
     await this.repoOps.refreshAll(state);
     return result;
   }
 
-  private reportOutcome(result: StepResult, success: string, state: RepoState): void {
+  private reportOutcome(
+    result: StepResult,
+    success: string,
+    state: RepoState,
+    undoable: boolean,
+  ): void {
     switch (result.kind) {
       case 'completed':
       case 'applied':
-        this.ops.toast.success(success);
+        this.ops.succeed(success, undoable ? this.undoer(state) : undefined);
         break;
       case 'conflicts':
         state.advancedOpError.set(`Conflicts in ${describeFiles(result.files)}`);
@@ -314,10 +327,14 @@ export class SequencerOps {
     }
   }
 
+  private undoer(state: RepoState): () => Promise<void> {
+    return () => this.undoOps.undo(state);
+  }
+
   private reportRebase(result: RebaseResult, label: string, state: RepoState): void {
     switch (result.kind) {
       case 'rebased':
-        this.ops.toast.success(`Rebased ${label}.`);
+        this.ops.succeed(`Rebased ${label}.`, this.undoer(state));
         break;
       case 'up_to_date':
         this.ops.toast.info(`${label} is already up to date.`);

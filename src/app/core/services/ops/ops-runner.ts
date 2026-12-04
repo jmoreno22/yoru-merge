@@ -7,6 +7,10 @@ import {
 import { TauriGitService } from '../tauri-git.service';
 import { ToastService } from '../toast.service';
 
+/** One key for every undoable result, so a newer one replaces the older. */
+const UNDOABLE_TOAST_KEY = 'undo-result';
+const ACTION_TIMEOUT_MS = 10000;
+
 export interface RunOptions {
   /**
    * Flags raised while the action runs. If any is already set the action is
@@ -19,6 +23,12 @@ export interface RunOptions {
   failure?: string;
   /** Toast shown when the action completes without throwing. */
   success?: string;
+  /**
+   * Reverses the operation. Its presence marks the run as undoable: the success
+   * toast then offers Undo and shares one dedupe key with every other undoable
+   * result toast.
+   */
+  undo?: () => void | Promise<void>;
 }
 
 /**
@@ -42,7 +52,7 @@ export class OpsRunner {
     options.errorSignal?.set(null);
     try {
       const result = await action();
-      if (options.success) this.toast.success(options.success);
+      if (options.success) this.succeed(options.success, options.undo);
       return result;
     } catch (error: unknown) {
       this.reportError(error, options.failure, options.errorSignal);
@@ -50,6 +60,21 @@ export class OpsRunner {
     } finally {
       for (const flag of busy) flag.set(false);
     }
+  }
+
+  /** Success toast; with `undo` it offers Undo and replaces any earlier one. */
+  succeed(message: string, undo?: () => void | Promise<void>): void {
+    if (!undo) {
+      this.toast.success(message);
+      return;
+    }
+    this.toast.show({
+      kind: 'success',
+      message,
+      action: { label: 'Undo', run: undo },
+      key: UNDOABLE_TOAST_KEY,
+      timeoutMs: ACTION_TIMEOUT_MS,
+    });
   }
 
   /**

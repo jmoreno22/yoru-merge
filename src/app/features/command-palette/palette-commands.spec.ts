@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { signal, type WritableSignal } from '@angular/core';
 import { describe, expect, it, vi } from 'vitest';
 import type { RepoStateKind } from '../../core/models';
@@ -12,6 +13,8 @@ interface Overrides {
   readonly conflicts?: number;
   readonly stashes?: number;
   readonly tabs?: number;
+  readonly undoLabel?: string | null;
+  readonly redoLabel?: string | null;
 }
 
 function contextWith(overrides: Overrides = {}): PaletteContext {
@@ -23,6 +26,8 @@ function contextWith(overrides: Overrides = {}): PaletteContext {
     conflicts = 0,
     stashes = 0,
     tabs = 1,
+    undoLabel = null,
+    redoLabel = null,
   } = overrides;
 
   const repo = {
@@ -40,6 +45,10 @@ function contextWith(overrides: Overrides = {}): PaletteContext {
     pushAction: vi.fn(),
     refreshAll: vi.fn(),
     close: vi.fn(),
+    undoLabel: signal(undoLabel),
+    redoLabel: signal(redoLabel),
+    undoAction: vi.fn(),
+    redoAction: vi.fn(),
   };
 
   const workspace = {
@@ -257,6 +266,62 @@ describe('buildPaletteCommands', () => {
     expect(context.repo.fetchAction).toHaveBeenCalledWith({
       remote: null,
       prune: true,
+    });
+  });
+
+  describe('undo and redo entries', () => {
+    const entry = (context: PaletteContext, id: 'edit.undo' | 'edit.redo') =>
+      buildPaletteCommands(context).find((command) => command.id === id);
+
+    it('AC-18: names the operation each side would reverse or reapply', () => {
+      const context = contextWith({
+        undoLabel: 'Delete branch feature/x',
+        redoLabel: 'Commit "Fix the parser"',
+      });
+      expect(entry(context, 'edit.undo')?.label).toBe('Undo: Delete branch feature/x');
+      expect(entry(context, 'edit.redo')?.label).toBe('Redo: Commit "Fix the parser"');
+    });
+
+    it('AC-18: shows the keys through the shortcuts the shell registers', () => {
+      const context = contextWith({ undoLabel: 'Commit "x"', redoLabel: 'Commit "y"' });
+      expect(entry(context, 'edit.undo')?.shortcutId).toBe('edit.undo');
+      expect(entry(context, 'edit.redo')?.shortcutId).toBe('edit.redo');
+    });
+
+    it('AC-06: reads "nothing to undo / redo" when a stack is empty', () => {
+      const context = contextWith();
+      expect(entry(context, 'edit.undo')?.label).toBe('Undo — nothing to undo');
+      expect(entry(context, 'edit.redo')?.label).toBe('Redo — nothing to redo');
+      expect(visible(context)).toContain('edit.undo');
+      expect(visible(context)).toContain('edit.redo');
+    });
+
+    it('AC-06: choosing an empty entry calls nothing', () => {
+      const context = contextWith();
+      expect(entry(context, 'edit.undo')).toBeDefined();
+      expect(entry(context, 'edit.redo')).toBeDefined();
+      entry(context, 'edit.undo')?.run();
+      entry(context, 'edit.redo')?.run();
+      expect(context.repo.undoAction).not.toHaveBeenCalled();
+      expect(context.repo.redoAction).not.toHaveBeenCalled();
+    });
+
+    it('AC-19: choosing an entry acts even while a text field has focus', () => {
+      const field = document.createElement('textarea');
+      document.body.append(field);
+      field.focus();
+      try {
+        const context = contextWith({
+          undoLabel: 'Commit "x"',
+          redoLabel: 'Commit "y"',
+        });
+        entry(context, 'edit.undo')?.run();
+        entry(context, 'edit.redo')?.run();
+        expect(context.repo.undoAction).toHaveBeenCalledOnce();
+        expect(context.repo.redoAction).toHaveBeenCalledOnce();
+      } finally {
+        field.remove();
+      }
     });
   });
 });

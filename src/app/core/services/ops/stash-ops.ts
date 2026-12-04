@@ -3,12 +3,14 @@ import type { StashSaveOptions } from '../tauri-git.service';
 import type { RepoState } from '../workspace.store';
 import { OpsRunner } from './ops-runner';
 import { RepoOps } from './repo-ops';
+import { UndoOps } from './undo-ops';
 
 /** Stash list and lifecycle. */
 @Injectable({ providedIn: 'root' })
 export class StashOps {
   private readonly ops = inject(OpsRunner);
   private readonly repoOps = inject(RepoOps);
+  private readonly undoOps = inject(UndoOps);
 
   async refresh(state: RepoState): Promise<void> {
     const repo = state.repo();
@@ -60,6 +62,7 @@ export class StashOps {
         failure: pop ? 'Could not pop the stash' : 'Could not apply the stash',
         errorSignal: state.stashError,
         success: pop ? 'Stash popped.' : 'Stash applied.',
+        undo: pop ? () => this.undoOps.undo(state) : undefined,
       },
     );
   }
@@ -79,6 +82,7 @@ export class StashOps {
         failure: 'Could not drop the stash',
         errorSignal: state.stashError,
         success: 'Stash dropped.',
+        undo: () => this.undoOps.undo(state),
       },
     );
   }
