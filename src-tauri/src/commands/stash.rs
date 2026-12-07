@@ -11,7 +11,7 @@ use super::git::{
 };
 use crate::models::StashEntry;
 use crate::undo::{
-    record, FileContent, FileFingerprint, JournalEntry, OperationKind, RefPosition, StackEvents,
+    recorded, FileContent, FileFingerprint, JournalEntry, OperationKind, RefPosition, StackEvents,
     UndoJournals,
 };
 
@@ -161,11 +161,17 @@ pub(crate) fn stash_drop_recorded(
     index: u32,
 ) -> Result<(), String> {
     validate_repo_path(path)?;
-    let (commit, message) = stash_identity(path, index)?;
-    stash_drop_inner(path, index)?;
-    let entry = stash_entry(OperationKind::StashDrop, "Drop", &commit, &message);
-    record(journals, path, entry, events);
-    Ok(())
+    recorded(journals, events, path, || {
+        let dropped = stash_identity(path, index)
+            .and_then(|identity| stash_drop_inner(path, index).map(|()| identity));
+        match dropped {
+            Ok((commit, message)) => {
+                let entry = stash_entry(OperationKind::StashDrop, "Drop", &commit, &message);
+                (Ok(()), Some(entry))
+            }
+            Err(message) => (Err(message), None),
+        }
+    })
 }
 
 /// Paths a stash would write, untracked ones included.
@@ -187,6 +193,18 @@ fn stash_paths(path: &str, index: u32) -> Result<Vec<String>, String> {
         .collect())
 }
 
+/// Paths staged as new files right now.
+fn staged_additions(path: &str) -> Result<Vec<String>, String> {
+    let listed = GitCmd::in_repo(path)
+        .args(["diff", "--cached", "--name-only", "-z", "--diff-filter=A"])
+        .run()?;
+    Ok(listed
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
 /// Only `pop = true` is recorded; a plain apply keeps the stash and changes nothing to undo.
 pub(crate) fn stash_apply_recorded(
     journals: &UndoJournals,
@@ -199,6 +217,15 @@ pub(crate) fn stash_apply_recorded(
         return stash_apply_inner(path, index, false);
     }
     validate_repo_path(path)?;
+    recorded(journals, events, path, || {
+        match pop_and_entry(path, index) {
+            Ok(entry) => (Ok(()), Some(entry)),
+            Err(message) => (Err(message), None),
+        }
+    })
+}
+
+fn pop_and_entry(path: &str, index: u32) -> Result<JournalEntry, String> {
     let (commit, message) = stash_identity(path, index)?;
     let paths = stash_paths(path, index)?;
     let worktree = Path::new(path);
@@ -209,8 +236,15 @@ pub(crate) fn stash_apply_recorded(
             content: std::fs::read(worktree.join(p)).ok(),
         })
         .collect();
+    let staged_before = staged_additions(path)?;
     // A pop stopped on conflicts fails here, so it is never recorded.
     stash_apply_inner(path, index, true)?;
+    // The pop already ran; failing now would leave it unrecorded.
+    let index_added = staged_additions(path)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| !staged_before.contains(p))
+        .collect();
     let after = paths
         .into_iter()
         .map(|p| FileFingerprint {
@@ -223,8 +257,8 @@ pub(crate) fn stash_apply_recorded(
     let mut entry =
         stash_entry(OperationKind::StashPop, "Pop", &commit, &message).with_restore_files(before);
     entry.touched_files = after;
-    record(journals, path, entry, events);
-    Ok(())
+    entry.index_added = index_added;
+    Ok(entry)
 }
 
 // ── Tauri commands ────────────────────────────────────────────────────────────

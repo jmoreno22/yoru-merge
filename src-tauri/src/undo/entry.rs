@@ -71,6 +71,9 @@ pub struct JournalEntry {
     pub pending: bool,
     /// The branch the operation left checked out; `None` when it does not move HEAD.
     pub head_branch: Option<String>,
+    /// The branch checked out before an operation that checked `head_branch` out
+    /// itself (a rebase of another branch); undo returns to it.
+    pub previous_branch: Option<String>,
     /// Upstream a deleted branch had, so undo can give it back.
     pub upstream: Option<BranchUpstream>,
     /// Object id of a deleted annotated tag; `refs` only hold the peeled commit.
@@ -79,6 +82,8 @@ pub struct JournalEntry {
     pub stash: Option<StashRecord>,
     /// Pre-pop content of every file a pop touched, in the order to restore them.
     pub restore_files: Vec<FileContent>,
+    /// Files a stash pop added to the index; its undo takes them out again.
+    pub index_added: Vec<String>,
 }
 
 impl JournalEntry {
@@ -92,15 +97,22 @@ impl JournalEntry {
             saved_discard_id: None,
             pending: false,
             head_branch: None,
+            previous_branch: None,
             upstream: None,
             tag_object: None,
             stash: None,
             restore_files: Vec::new(),
+            index_added: Vec::new(),
         }
     }
 
     pub fn with_head_branch(mut self, branch: &str) -> Self {
         self.head_branch = Some(branch.to_owned());
+        self
+    }
+
+    pub fn with_previous_branch(mut self, branch: Option<String>) -> Self {
+        self.previous_branch = branch;
         self
     }
 

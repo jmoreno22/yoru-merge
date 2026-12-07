@@ -472,16 +472,22 @@ pub(crate) fn checkout_branch_saved(
     };
 
     let result = checkout_branch_inner(path, name, create_tracking, force);
-    if let Some(id) = kept {
-        let worktree = Path::new(path);
-        if result == CheckoutResult::Success {
+    let Some(id) = kept else { return result };
+    let worktree = Path::new(path);
+    match result {
+        CheckoutResult::Success => {
             // A missing stamp only makes a later restore refuse, never overwrite.
             let _ = discards::record_post_fingerprints(worktree, &id);
-        } else {
-            let _ = discards::delete(worktree, &id);
+            CheckoutResult::Success
+        }
+        CheckoutResult::Error { message } => CheckoutResult::Error {
+            message: discards::settle_failed(worktree, &id, message),
+        },
+        other => {
+            discards::settle_failed(worktree, &id, String::new());
+            other
         }
     }
-    result
 }
 
 /// Fetch `branch`'s upstream and fast-forward it when possible.

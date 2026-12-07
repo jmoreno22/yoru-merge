@@ -311,6 +311,22 @@ fn a_rebase_round_trips() {
     });
 }
 
+/// The drag-and-drop rebase: `git rebase <onto> <branch>` checks `branch` out, so the
+/// undo also has to give back the branch that was checked out before.
+#[test]
+fn a_rebase_of_a_branch_that_was_not_checked_out_round_trips() {
+    round_trip(true, |path| {
+        diverged(path);
+        let op: Op = Box::new(|j, e, p| {
+            assert_eq!(
+                rebase_branch_recorded(j, e, p, "feature", "main"),
+                RebaseResult::Rebased
+            );
+        });
+        ("Rebase feature".into(), op)
+    });
+}
+
 #[test]
 fn an_interactive_rebase_round_trips() {
     round_trip(true, |path| {
@@ -426,6 +442,17 @@ fn a_branch_rename_round_trips() {
     });
 }
 
+/// `git branch -m` carries HEAD along, so the checked-out branch is renamed back in place.
+#[test]
+fn a_rename_of_the_checked_out_branch_round_trips() {
+    round_trip(true, |_| {
+        let op: Op = Box::new(|j, e, p| {
+            rename_branch_recorded(j, e, p, "main", "renamed").expect("rename");
+        });
+        ("Rename branch main to renamed".into(), op)
+    });
+}
+
 #[test]
 fn a_lightweight_tag_delete_round_trips() {
     round_trip(true, |path| {
@@ -460,6 +487,19 @@ fn a_stash_pop_with_an_untracked_file_round_trips() {
         write_file(path, "a.txt", "stashed\r\n");
         write_file(path, "u.txt", "untracked in the stash\n");
         git_ok(path, &["stash", "push", "-u", "-m", "wip"]);
+        let op: Op = Box::new(|j, e, p| stash_apply_recorded(j, e, p, 0, true).expect("pop"));
+        ("Pop stash \"On main: wip\"".into(), op)
+    });
+}
+
+/// `git stash pop` stages a file that was new in the stash, so the undo has to take it
+/// out of the index too, or the redo's pop leaves it deleted.
+#[test]
+fn a_stash_pop_with_a_new_staged_file_round_trips() {
+    round_trip(true, |path| {
+        write_file(path, "n.txt", "new and staged\n");
+        git_ok(path, &["add", "n.txt"]);
+        git_ok(path, &["stash", "push", "-m", "wip"]);
         let op: Op = Box::new(|j, e, p| stash_apply_recorded(j, e, p, 0, true).expect("pop"));
         ("Pop stash \"On main: wip\"".into(), op)
     });
@@ -553,7 +593,7 @@ fn a_hunk_discard_round_trips() {
         let second = diff.match_indices("\n@@").nth(1).expect("two hunks").0;
         let first_hunk = diff[..=second].to_owned();
         let op: Op = Box::new(move |j, e, p| {
-            apply_patch_recorded(j, e, p, &first_hunk, true, false).expect("discard hunk");
+            apply_patch_recorded(j, e, p, &first_hunk, true, false, None).expect("discard hunk");
         });
         ("Discard hunk in h.txt".into(), op)
     });
@@ -611,6 +651,118 @@ fn a_stopped_merge_refuses_the_undo() {
             operation: StoppedKind::Merge,
         },
     );
+}
+
+// --- a stopped operation finished or aborted outside Continue/Abort --------
+
+/// `topic` recorded, then a merge of `feature` into `main` recorded as stopped on conflicts.
+fn stopped_recorded_merge() -> (TempDir, String, UndoJournals, RecordedEvents, String) {
+    let (dir, path) = conflicted();
+    let (journals, events) = (UndoJournals::default(), RecordedEvents::default());
+    create_branch_recorded(&journals, &events, &path, "topic", None, false).expect("create");
+    let before = sha(&path, "main");
+    let result = merge_branch_recorded(&journals, &events, &path, "feature", false, false);
+    assert!(
+        matches!(result, Ok(MergeResult::Conflicts { .. })),
+        "{result:?}"
+    );
+    write_file(&path, "file.txt", "resolved\n");
+    git_ok(&path, &["add", "file.txt"]);
+    (dir, path, journals, events, before)
+}
+
+#[test]
+fn a_stopped_merge_committed_from_the_composer_never_blocks_the_stack() {
+    let (_dir, path, journals, events, before) = stopped_recorded_merge();
+    create_commit_recorded(
+        &journals,
+        &events,
+        &path,
+        "Merge feature",
+        false,
+        false,
+        false,
+    )
+    .expect("commit");
+
+    assert_eq!(
+        undo_inner(&journals, &events, &path),
+        done("Commit \"Merge feature\"")
+    );
+    assert_eq!(sha(&path, "main"), before);
+    assert_eq!(
+        undo_inner(&journals, &events, &path),
+        done("Create branch topic")
+    );
+}
+
+#[test]
+fn a_stopped_merge_committed_in_a_terminal_is_undone_as_the_merge() {
+    let (_dir, path, journals, events, before) = stopped_recorded_merge();
+    git_ok(&path, &["commit", "--no-edit"]);
+
+    assert_eq!(
+        undo_inner(&journals, &events, &path),
+        done("Merge feature into main")
+    );
+    assert_eq!(sha(&path, "main"), before);
+    assert_eq!(
+        undo_inner(&journals, &events, &path),
+        done("Create branch topic")
+    );
+}
+
+#[test]
+fn a_stopped_merge_aborted_in_a_terminal_leaves_the_stack() {
+    let (_dir, path, journals, events, _) = stopped_recorded_merge();
+    git_ok(&path, &["merge", "--abort"]);
+
+    assert_eq!(
+        undo_inner(&journals, &events, &path),
+        done("Create branch topic")
+    );
+}
+
+#[test]
+fn a_stopped_merge_finished_in_a_terminal_is_settled_before_the_next_operation_is_recorded() {
+    let (_dir, path, journals, events, before) = stopped_recorded_merge();
+    git_ok(&path, &["commit", "--no-edit"]);
+    create_branch_recorded(&journals, &events, &path, "other", None, false).expect("create");
+
+    assert_eq!(
+        undo_inner(&journals, &events, &path),
+        done("Create branch other")
+    );
+    assert_eq!(
+        undo_inner(&journals, &events, &path),
+        done("Merge feature into main")
+    );
+    assert_eq!(sha(&path, "main"), before);
+    assert_eq!(
+        undo_inner(&journals, &events, &path),
+        done("Create branch topic")
+    );
+}
+
+#[test]
+fn a_stopped_operation_that_clears_the_redo_half_says_so() {
+    let (_dir, path) = conflicted();
+    let (journals, events) = (UndoJournals::default(), RecordedEvents::default());
+    create_branch_recorded(&journals, &events, &path, "topic", None, false).expect("create");
+    assert_eq!(
+        undo_inner(&journals, &events, &path),
+        done("Create branch topic")
+    );
+    events.clear();
+
+    let result = merge_branch_recorded(&journals, &events, &path, "feature", false, false);
+
+    assert!(
+        matches!(result, Ok(MergeResult::Conflicts { .. })),
+        "{result:?}"
+    );
+    let last = events.all().pop().expect("an undo-stack-changed event");
+    assert_eq!(last.redo_label, None);
 }
 
 #[test]

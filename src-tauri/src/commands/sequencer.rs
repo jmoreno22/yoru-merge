@@ -49,24 +49,26 @@ pub(crate) fn continue_recorded(
     path: &str,
     args: &[&str],
 ) -> SequencerResult {
-    let result = run_step(path, args);
-    if result != SequencerResult::Completed {
-        return result;
-    }
-    let Ok(repo) = Repository::open(path) else {
-        return result;
-    };
-    // `run_step` also reports a rebase that stopped on the next `edit` as completed.
-    if observe::stopped_operation(&repo) != RepoState::Clean {
-        return result;
-    }
-    let event = journals.with(Path::new(path), |j| {
-        let entry = j.undo_top_mut().filter(|e| e.pending)?;
+    let (result, event) = journals.with(Path::new(path), |j| {
+        let result = run_step(path, args);
+        if result != SequencerResult::Completed {
+            return (result, None);
+        }
+        let Ok(repo) = Repository::open(path) else {
+            return (result, None);
+        };
+        // `run_step` also reports a rebase that stopped on the next `edit` as completed.
+        if observe::stopped_operation(&repo) != RepoState::Clean {
+            return (result, None);
+        }
+        let Some(entry) = j.undo_top_mut().filter(|e| e.pending) else {
+            return (result, None);
+        };
         for position in &mut entry.refs {
             position.after = observe::ref_position(&repo, &position.name);
         }
         j.finalise_pending();
-        Some(j.changed_event(path))
+        (result, Some(j.changed_event(path)))
     });
     if let Some(event) = event {
         events.stack_changed(event);
@@ -80,11 +82,13 @@ pub(crate) fn abort_recorded(
     path: &str,
     args: &[&str],
 ) -> SequencerResult {
-    let result = run_step(path, args);
-    if result == SequencerResult::Completed {
-        journals.with(Path::new(path), |j| j.drop_pending());
-    }
-    result
+    journals.with(Path::new(path), |j| {
+        let result = run_step(path, args);
+        if result == SequencerResult::Completed {
+            j.drop_pending();
+        }
+        result
+    })
 }
 
 macro_rules! sequencer_command {

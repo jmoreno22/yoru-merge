@@ -85,6 +85,7 @@ pub(crate) fn short_sha(sha: &str) -> &str {
 pub(crate) struct BranchTip {
     pub(crate) branch: String,
     before: String,
+    previous: Option<String>,
 }
 
 impl BranchTip {
@@ -106,7 +107,21 @@ impl BranchTip {
 
     fn read(repo: &Repository, branch: String) -> Option<Self> {
         let before = observe::ref_position(repo, &format!("refs/heads/{branch}"))?;
-        Some(Self { branch, before })
+        Some(Self {
+            branch,
+            before,
+            previous: None,
+        })
+    }
+
+    /// For an operation that checks `branch` out itself: remembers the branch
+    /// checked out before it, so undo can return there.
+    pub(crate) fn switched_from_checked_out(mut self, path: &str) -> Self {
+        let repo = Repository::open(path).ok();
+        self.previous = repo
+            .and_then(|r| observe::checked_out_branch(&r))
+            .filter(|b| *b != self.branch);
+        self
     }
 
     fn refname(&self) -> String {
@@ -130,60 +145,51 @@ impl BranchTip {
             before: Some(self.before.clone()),
             after: Some(after),
         }];
-        Some(JournalEntry::new(kind, label, refs).with_head_branch(&self.branch))
+        Some(
+            JournalEntry::new(kind, label, refs)
+                .with_head_branch(&self.branch)
+                .with_previous_branch(self.previous.clone()),
+        )
     }
 
-    /// Records a completed operation; one that left the branch where it was
-    /// has nothing to undo and is not recorded.
-    pub(crate) fn record(
+    /// The completed operation to record; `None` when it left the branch where it
+    /// was, as there is nothing to undo.
+    pub(crate) fn completed(
         &self,
-        journals: &UndoJournals,
-        events: &impl StackEvents,
         path: &str,
         kind: OperationKind,
         label: &str,
-    ) {
-        let Some(entry) = self.entry(path, kind, label) else {
-            return;
-        };
-        if entry.refs[0].after.as_deref() != Some(self.before.as_str()) {
-            undo::record(journals, path, entry, events);
-        }
+    ) -> Option<JournalEntry> {
+        self.entry(path, kind, label)
+            .filter(|e| e.refs[0].after.as_deref() != Some(self.before.as_str()))
     }
 
-    /// Keeps a pending entry for an operation stopped on conflicts or paused;
-    /// the sequencer commands finalise or drop it, so nobody is told yet.
-    pub(crate) fn record_stopped(
-        &self,
-        journals: &UndoJournals,
-        path: &str,
-        kind: OperationKind,
-        label: &str,
-    ) {
+    /// A pending entry for an operation stopped on conflicts or paused; the
+    /// sequencer commands finalise or drop it.
+    pub(crate) fn stopped(&self, kind: OperationKind, label: &str) -> JournalEntry {
         let refs = vec![RefPosition {
             name: self.refname(),
             before: Some(self.before.clone()),
             after: None,
         }];
-        let entry = JournalEntry::stopped(kind, label, refs).with_head_branch(&self.branch);
-        journals.with(Path::new(path), |j| j.push(entry));
+        JournalEntry::stopped(kind, label, refs)
+            .with_head_branch(&self.branch)
+            .with_previous_branch(self.previous.clone())
     }
 }
 
-fn record_patch(
-    journals: &UndoJournals,
-    events: &impl StackEvents,
+fn patch_entry(
     path: &str,
     tip: Option<BranchTip>,
     result: &PatchApplyResult,
     kind: OperationKind,
     label: &str,
-) {
-    let Some(tip) = tip else { return };
+) -> Option<JournalEntry> {
+    let tip = tip?;
     match result {
-        PatchApplyResult::Applied => tip.record(journals, events, path, kind, label),
-        PatchApplyResult::Conflicts { .. } => tip.record_stopped(journals, path, kind, label),
-        PatchApplyResult::Error { .. } => {}
+        PatchApplyResult::Applied => tip.completed(path, kind, label),
+        PatchApplyResult::Conflicts { .. } => Some(tip.stopped(kind, label)),
+        PatchApplyResult::Error { .. } => None,
     }
 }
 
@@ -224,19 +230,17 @@ pub(crate) fn cherry_pick_recorded(
     path: &str,
     sha: &str,
 ) -> Result<PatchApplyResult, String> {
-    let tip = BranchTip::checked_out(path);
-    let result = cherry_pick_inner(path, sha)?;
     let label = format!("Cherry-pick {}", short_sha(sha));
-    record_patch(
-        journals,
-        events,
-        path,
-        tip,
-        &result,
-        OperationKind::CherryPick,
-        &label,
-    );
-    Ok(result)
+    undo::recorded(journals, events, path, || {
+        let tip = BranchTip::checked_out(path);
+        match cherry_pick_inner(path, sha) {
+            Ok(result) => {
+                let entry = patch_entry(path, tip, &result, OperationKind::CherryPick, &label);
+                (Ok(result), entry)
+            }
+            Err(message) => (Err(message), None),
+        }
+    })
 }
 
 pub(crate) fn revert_commit_recorded(
@@ -245,19 +249,17 @@ pub(crate) fn revert_commit_recorded(
     path: &str,
     sha: &str,
 ) -> Result<PatchApplyResult, String> {
-    let tip = BranchTip::checked_out(path);
-    let result = revert_commit_inner(path, sha)?;
     let label = format!("Revert {}", short_sha(sha));
-    record_patch(
-        journals,
-        events,
-        path,
-        tip,
-        &result,
-        OperationKind::Revert,
-        &label,
-    );
-    Ok(result)
+    undo::recorded(journals, events, path, || {
+        let tip = BranchTip::checked_out(path);
+        match revert_commit_inner(path, sha) {
+            Ok(result) => {
+                let entry = patch_entry(path, tip, &result, OperationKind::Revert, &label);
+                (Ok(result), entry)
+            }
+            Err(message) => (Err(message), None),
+        }
+    })
 }
 
 /// Apply `sha` on top of the current branch.
@@ -362,21 +364,21 @@ pub(crate) fn rebase_branch_recorded(
     branch: &str,
     onto: &str,
 ) -> RebaseResult {
-    let tip = BranchTip::of(path, branch);
-    let result = rebase_branch_inner(path, branch, onto);
-    if let Some(tip) = tip {
-        let label = format!("Rebase {}", tip.branch);
-        match result {
-            RebaseResult::Rebased => {
-                tip.record(journals, events, path, OperationKind::Rebase, &label)
+    undo::recorded(journals, events, path, || {
+        let tip = BranchTip::of(path, branch).map(|t| t.switched_from_checked_out(path));
+        let result = rebase_branch_inner(path, branch, onto);
+        let entry = tip.and_then(|tip| {
+            let label = format!("Rebase {}", tip.branch);
+            match result {
+                RebaseResult::Rebased => tip.completed(path, OperationKind::Rebase, &label),
+                RebaseResult::Conflicts { .. } | RebaseResult::Paused { .. } => {
+                    Some(tip.stopped(OperationKind::Rebase, &label))
+                }
+                _ => None,
             }
-            RebaseResult::Conflicts { .. } | RebaseResult::Paused { .. } => {
-                tip.record_stopped(journals, path, OperationKind::Rebase, &label)
-            }
-            _ => {}
-        }
-    }
-    result
+        });
+        (result, entry)
+    })
 }
 
 pub(crate) fn reset_to_commit_recorded(
@@ -389,11 +391,15 @@ pub(crate) fn reset_to_commit_recorded(
     if let Err(message) = validate_reset(path, sha, mode) {
         return ResetResult::Error { message };
     }
+    undo::recorded(journals, events, path, || reset_and_entry(path, sha, mode))
+}
+
+fn reset_and_entry(path: &str, sha: &str, mode: &str) -> (ResetResult, Option<JournalEntry>) {
     let tip = BranchTip::checked_out(path);
     let kept = if mode == "hard" {
         match keep_tracked_changes(path, DiscardOperation::HardReset) {
             Ok(kept) => kept,
-            Err(message) => return ResetResult::Error { message },
+            Err(message) => return (ResetResult::Error { message }, None),
         }
     } else {
         None
@@ -401,38 +407,36 @@ pub(crate) fn reset_to_commit_recorded(
 
     let result = reset_to_commit_inner(path, sha, mode);
     let worktree = Path::new(path);
-    if !matches!(result, ResetResult::Reset { .. }) {
-        if let Some(id) = &kept {
-            let _ = discards::delete(worktree, id);
-        }
-        return result;
+    if let ResetResult::Error { message } = result {
+        let message = match &kept {
+            Some(id) => discards::settle_failed(worktree, id, message),
+            None => message,
+        };
+        return (ResetResult::Error { message }, None);
     }
     if let Some(id) = &kept {
         // A missing stamp only makes a later undo refuse, never overwrite.
         let _ = discards::record_post_fingerprints(worktree, id);
     }
 
-    let Some(tip) = tip else { return result };
+    let Some(tip) = tip else {
+        return (result, None);
+    };
     let kind = match mode {
         "soft" => OperationKind::ResetSoft,
         "mixed" => OperationKind::ResetMixed,
         _ => OperationKind::ResetHard,
     };
     let label = format!("Reset {} to {}", tip.branch, short_sha(sha));
-    match kept {
+    let entry = match kept {
         // The discarded changes alone are worth an undo even when the branch stayed put.
-        Some(id) => {
-            if let Some(entry) = tip.entry(path, kind, &label) {
-                let entry = JournalEntry {
-                    saved_discard_id: Some(id),
-                    ..entry
-                };
-                undo::record(journals, path, entry, events);
-            }
-        }
-        None => tip.record(journals, events, path, kind, &label),
-    }
-    result
+        Some(id) => tip.entry(path, kind, &label).map(|entry| JournalEntry {
+            saved_discard_id: Some(id),
+            ..entry
+        }),
+        None => tip.completed(path, kind, &label),
+    };
+    (result, entry)
 }
 
 /// Keeps every tracked change a hard reset or forced checkout is about to
@@ -651,20 +655,25 @@ pub(crate) fn apply_rebase_recorded(
     base: &str,
     entries: &[RebaseTodoEntry],
 ) -> Result<RebaseResult, String> {
-    let tip = BranchTip::checked_out(path);
-    let result = apply_rebase_inner(path, base, entries)?;
-    if let Some(tip) = tip {
-        let kind = OperationKind::InteractiveRebase;
-        let label = format!("Interactive rebase {}", tip.branch);
-        match result {
-            RebaseResult::Rebased => tip.record(journals, events, path, kind, &label),
-            RebaseResult::Conflicts { .. } | RebaseResult::Paused { .. } => {
-                tip.record_stopped(journals, path, kind, &label)
+    undo::recorded(journals, events, path, || {
+        let tip = BranchTip::checked_out(path);
+        let result = match apply_rebase_inner(path, base, entries) {
+            Ok(result) => result,
+            Err(message) => return (Err(message), None),
+        };
+        let entry = tip.and_then(|tip| {
+            let kind = OperationKind::InteractiveRebase;
+            let label = format!("Interactive rebase {}", tip.branch);
+            match result {
+                RebaseResult::Rebased => tip.completed(path, kind, &label),
+                RebaseResult::Conflicts { .. } | RebaseResult::Paused { .. } => {
+                    Some(tip.stopped(kind, &label))
+                }
+                _ => None,
             }
-            _ => {}
-        }
-    }
-    Ok(result)
+        });
+        (Ok(result), entry)
+    })
 }
 
 /// Commits between `base` and `HEAD`, oldest first, all set to `pick`.
@@ -1470,6 +1479,33 @@ mod tests {
         }
         assert_eq!(head(&path), before);
         assert!(Path::new(&path).join("b.txt").exists());
+        assert_eq!(std::fs::read(&file).unwrap(), DIRTY);
+        assert_eq!(saved_discards(&path), Vec::<String>::new());
+        assert_nothing_recorded(&journals, &events, &path);
+    }
+
+    #[test]
+    fn a_hard_reset_git_refuses_before_touching_the_tree_leaves_no_saved_discard() {
+        let (_dir, path) = init_repo();
+        let (_, before) = two_commits(&path);
+        let file = Path::new(&path).join("a.txt");
+        std::fs::write(&file, DIRTY).unwrap();
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        let result = reset_to_commit_recorded(
+            &journals,
+            &events,
+            &path,
+            "0123456789abcdef0123456789abcdef01234567",
+            "hard",
+        );
+
+        let ResetResult::Error { message } = result else {
+            panic!("expected ResetResult::Error, got {result:?}");
+        };
+        assert!(!message.contains("Recent discards"), "{message}");
+        assert_eq!(head(&path), before);
         assert_eq!(std::fs::read(&file).unwrap(), DIRTY);
         assert_eq!(saved_discards(&path), Vec::<String>::new());
         assert_nothing_recorded(&journals, &events, &path);

@@ -6,7 +6,7 @@
 use super::advanced::BranchTip;
 use super::git::{blocking, validate_pathspec, validate_ref, validate_repo_path, GitCmd};
 use crate::models::{ConflictFile, MergeContent, MergeResult};
-use crate::undo::{OperationKind, StackEvents, UndoJournals};
+use crate::undo::{self, OperationKind, StackEvents, UndoJournals};
 use std::path::{Component, Path, PathBuf};
 use tauri::{AppHandle, Manager};
 
@@ -244,21 +244,26 @@ pub(crate) fn merge_branch_recorded(
     squash: bool,
     no_ff: bool,
 ) -> Result<MergeResult, String> {
-    let tip = BranchTip::checked_out(path);
-    let result = merge_branch_inner(path, branch, squash, no_ff)?;
-    // A squash leaves no commit and no merge in progress: nothing to undo or finalise.
-    if let Some(tip) = tip.filter(|_| !squash) {
-        let kind = OperationKind::Merge;
-        let label = format!("Merge {branch} into {}", tip.branch);
-        match result {
-            MergeResult::Success | MergeResult::FastForward => {
-                tip.record(journals, events, path, kind, &label)
+    undo::recorded(journals, events, path, || {
+        let tip = BranchTip::checked_out(path);
+        let result = match merge_branch_inner(path, branch, squash, no_ff) {
+            Ok(result) => result,
+            Err(message) => return (Err(message), None),
+        };
+        // A squash leaves no commit and no merge in progress: nothing to undo or finalise.
+        let entry = tip.filter(|_| !squash).and_then(|tip| {
+            let kind = OperationKind::Merge;
+            let label = format!("Merge {branch} into {}", tip.branch);
+            match result {
+                MergeResult::Success | MergeResult::FastForward => {
+                    tip.completed(path, kind, &label)
+                }
+                MergeResult::Conflicts { .. } => Some(tip.stopped(kind, &label)),
+                MergeResult::UpToDate | MergeResult::Squashed => None,
             }
-            MergeResult::Conflicts { .. } => tip.record_stopped(journals, path, kind, &label),
-            MergeResult::UpToDate | MergeResult::Squashed => {}
-        }
-    }
-    Ok(result)
+        });
+        (Ok(result), entry)
+    })
 }
 
 pub(crate) fn abort_merge_recorded(
@@ -266,9 +271,11 @@ pub(crate) fn abort_merge_recorded(
     _events: &impl StackEvents,
     path: &str,
 ) -> Result<(), String> {
-    abort_merge_inner(path)?;
-    journals.with(Path::new(path), |j| j.drop_pending());
-    Ok(())
+    journals.with(Path::new(path), |j| {
+        abort_merge_inner(path)?;
+        j.drop_pending();
+        Ok(())
+    })
 }
 
 // ── Tauri commands ────────────────────────────────────────────────────────────

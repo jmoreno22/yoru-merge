@@ -223,6 +223,8 @@ pub async fn unstage_hunks(
 ///
 /// `cached` targets the index (stage selected lines); clearing it targets the
 /// work tree, which paired with `reverse` is how selected lines are discarded.
+/// `lines` is the number of selected lines when the patch discards a line
+/// selection rather than a whole hunk; the patch alone cannot tell them apart.
 #[tauri::command]
 pub async fn apply_patch(
     app: AppHandle,
@@ -230,6 +232,7 @@ pub async fn apply_patch(
     patch: String,
     reverse: bool,
     cached: bool,
+    lines: Option<u32>,
 ) -> Result<(), String> {
     blocking(move || {
         apply_patch_recorded(
@@ -239,13 +242,15 @@ pub async fn apply_patch(
             &patch,
             reverse,
             cached,
+            lines,
         )
     })
     .await
 }
 
-/// Records `Discard hunk in <path>` when `reverse && !cached`, after a saved discard
-/// of every file the patch touches; staging and unstaging record nothing.
+/// Records `Discard hunk in <path>` (or `Discard N lines in <path>` for a line
+/// selection) when `reverse && !cached`, after a saved discard of every file the
+/// patch touches; staging and unstaging record nothing.
 pub(crate) fn apply_patch_recorded(
     journals: &UndoJournals,
     events: &impl StackEvents,
@@ -253,6 +258,7 @@ pub(crate) fn apply_patch_recorded(
     patch: &str,
     reverse: bool,
     cached: bool,
+    lines: Option<u32>,
 ) -> Result<(), String> {
     if !reverse || cached {
         return apply_patch_inner(path, patch, reverse, cached);
@@ -260,33 +266,63 @@ pub(crate) fn apply_patch_recorded(
     validate_repo_path(path)?;
     let mut files = patch_paths(patch)?;
     files.dedup();
-    let Some(first) = files.first() else {
+    let Some(first) = files.first().cloned() else {
         return apply_patch_inner(path, patch, reverse, cached);
     };
-    let label = format!("Discard hunk in {first}");
+    let (operation, kind, label) = match lines {
+        Some(n) => (
+            DiscardOperation::DiscardLines,
+            OperationKind::DiscardLines,
+            format!(
+                "Discard {n} {} in {first}",
+                if n == 1 { "line" } else { "lines" }
+            ),
+        ),
+        None => (
+            DiscardOperation::DiscardHunk,
+            OperationKind::DiscardHunk,
+            format!("Discard hunk in {first}"),
+        ),
+    };
 
+    undo::recorded(journals, events, path, || {
+        match discard_patch(path, patch, &files, operation) {
+            Ok(id) => {
+                let entry = JournalEntry {
+                    saved_discard_id: Some(id),
+                    touched_files: undo::apply::fingerprints(path, &files),
+                    ..JournalEntry::new(kind, &label, Vec::new())
+                };
+                (Ok(()), Some(entry))
+            }
+            Err(message) => (Err(message), None),
+        }
+    })
+}
+
+/// Keeps the saved discard, applies the patch and returns the saved discard's id.
+fn discard_patch(
+    path: &str,
+    patch: &str,
+    files: &[String],
+    operation: DiscardOperation,
+) -> Result<String, String> {
     let worktree = Path::new(path);
     let id = discards::write_saved_discard(
         worktree,
-        DiscardOperation::DiscardHunk,
+        operation,
         &DiscardTarget::Files {
-            files: files.clone(),
+            files: files.to_vec(),
         },
         chrono::Utc::now(),
     )?;
-    if let Err(message) = apply_patch_inner(path, patch, reverse, cached) {
+    if let Err(message) = apply_patch_inner(path, patch, true, false) {
         let _ = discards::delete(worktree, &id);
         return Err(message);
     }
     // A missing stamp only makes a later undo refuse, never overwrite.
     let _ = discards::record_post_fingerprints(worktree, &id);
-    let entry = JournalEntry {
-        saved_discard_id: Some(id),
-        touched_files: undo::apply::fingerprints(path, &files),
-        ..JournalEntry::new(OperationKind::DiscardHunk, &label, Vec::new())
-    };
-    undo::record(journals, path, entry, events);
-    Ok(())
+    Ok(id)
 }
 
 #[cfg(test)]
@@ -650,7 +686,7 @@ mod discard_recording_tests {
         let journals = UndoJournals::default();
         let events = RecordedEvents::default();
 
-        apply_patch_recorded(&journals, &events, &path, &patch, true, false).unwrap();
+        apply_patch_recorded(&journals, &events, &path, &patch, true, false, None).unwrap();
 
         assert_eq!(
             fs::read(Path::new(&path).join("a.txt")).unwrap(),
@@ -659,13 +695,32 @@ mod discard_recording_tests {
         let saved = list(Path::new(&path)).unwrap();
         assert_eq!(saved.len(), 1);
         assert_eq!(copy_of(&path, &saved[0].id, "a.txt"), Some(edited));
-        // The patch alone cannot tell a hunk from a line selection (the UI sends the
-        // same flags for both), so every worktree-reverse patch is labelled a hunk.
         assert_eq!(
             undo_label(&journals, &path),
             Some((OperationKind::DiscardHunk, "Discard hunk in a.txt".into()))
         );
         assert_eq!(events.all().len(), 1);
+    }
+
+    #[test]
+    fn discarding_selected_lines_records_a_lines_discard() {
+        let (_dir, path) = repo();
+        edit(&path, "a.txt");
+        let patch = worktree_patch(&path, &["a.txt"]);
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        apply_patch_recorded(&journals, &events, &path, &patch, true, false, Some(2)).unwrap();
+
+        assert_eq!(
+            undo_label(&journals, &path),
+            Some((
+                OperationKind::DiscardLines,
+                "Discard 2 lines in a.txt".into()
+            ))
+        );
+        let saved = list(Path::new(&path)).unwrap();
+        assert_eq!(saved[0].operation, DiscardOperation::DiscardLines);
     }
 
     #[test]
@@ -677,7 +732,7 @@ mod discard_recording_tests {
         let journals = UndoJournals::default();
         let events = RecordedEvents::default();
 
-        apply_patch_recorded(&journals, &events, &path, &patch, true, false).unwrap();
+        apply_patch_recorded(&journals, &events, &path, &patch, true, false, None).unwrap();
 
         let saved = list(Path::new(&path)).unwrap();
         assert_eq!(saved.len(), 1);
@@ -693,7 +748,7 @@ mod discard_recording_tests {
         let journals = UndoJournals::default();
         let events = RecordedEvents::default();
 
-        apply_patch_recorded(&journals, &events, &path, &patch, false, true).unwrap();
+        apply_patch_recorded(&journals, &events, &path, &patch, false, true, None).unwrap();
 
         assert!(!git_ok(&path, &["diff", "--cached", "--name-only"]).is_empty());
         assert_eq!(undo_label(&journals, &path), None);
@@ -710,7 +765,7 @@ mod discard_recording_tests {
         let journals = UndoJournals::default();
         let events = RecordedEvents::default();
 
-        apply_patch_recorded(&journals, &events, &path, &patch, true, true).unwrap();
+        apply_patch_recorded(&journals, &events, &path, &patch, true, true, None).unwrap();
 
         assert!(git_ok(&path, &["diff", "--cached", "--name-only"]).is_empty());
         assert_eq!(undo_label(&journals, &path), None);

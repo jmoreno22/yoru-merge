@@ -7,7 +7,7 @@ use super::git::{
     stderr_or, validate_ref, validate_remote_name, validate_repo_path, validate_revision, GitCmd,
 };
 use crate::models::{CheckoutResult, CompareResult};
-use crate::undo::{record, JournalEntry, OperationKind, RefPosition, StackEvents, UndoJournals};
+use crate::undo::{recorded, JournalEntry, OperationKind, RefPosition, StackEvents, UndoJournals};
 
 fn create_branch_inner(
     path: &str,
@@ -296,23 +296,26 @@ pub(crate) fn create_branch_recorded(
     start_point: Option<&str>,
     checkout: bool,
 ) -> Result<(), String> {
-    create_branch_inner(path, name, start_point, checkout)?;
-    let refname = format!("refs/heads/{name}");
-    let position = RefPosition {
-        after: resolve_rev(path, &refname),
-        name: refname,
-        before: None,
-    };
-    let mut entry = JournalEntry::new(
-        OperationKind::BranchCreate,
-        &format!("Create branch {name}"),
-        vec![position],
-    );
-    if checkout {
-        entry = entry.with_head_branch(name);
-    }
-    record(journals, path, entry, events);
-    Ok(())
+    recorded(journals, events, path, || {
+        if let Err(message) = create_branch_inner(path, name, start_point, checkout) {
+            return (Err(message), None);
+        }
+        let refname = format!("refs/heads/{name}");
+        let position = RefPosition {
+            after: resolve_rev(path, &refname),
+            name: refname,
+            before: None,
+        };
+        let mut entry = JournalEntry::new(
+            OperationKind::BranchCreate,
+            &format!("Create branch {name}"),
+            vec![position],
+        );
+        if checkout {
+            entry = entry.with_head_branch(name);
+        }
+        (Ok(()), Some(entry))
+    })
 }
 
 pub(crate) fn delete_branch_recorded(
@@ -322,25 +325,28 @@ pub(crate) fn delete_branch_recorded(
     name: &str,
     force: bool,
 ) -> Result<(), String> {
-    let refname = format!("refs/heads/{name}");
-    let tip = resolve_rev(path, &refname);
-    let remote = branch_config(path, name, "remote");
-    let merge = branch_config(path, name, "merge");
-    delete_branch_inner(path, name, force)?;
-    let mut entry = JournalEntry::new(
-        OperationKind::BranchDelete,
-        &format!("Delete branch {name}"),
-        vec![RefPosition {
-            name: refname,
-            before: tip,
-            after: None,
-        }],
-    );
-    if let (Some(remote), Some(merge)) = (remote, merge) {
-        entry = entry.with_upstream(&remote, &merge);
-    }
-    record(journals, path, entry, events);
-    Ok(())
+    recorded(journals, events, path, || {
+        let refname = format!("refs/heads/{name}");
+        let tip = resolve_rev(path, &refname);
+        let remote = branch_config(path, name, "remote");
+        let merge = branch_config(path, name, "merge");
+        if let Err(message) = delete_branch_inner(path, name, force) {
+            return (Err(message), None);
+        }
+        let mut entry = JournalEntry::new(
+            OperationKind::BranchDelete,
+            &format!("Delete branch {name}"),
+            vec![RefPosition {
+                name: refname,
+                before: tip,
+                after: None,
+            }],
+        );
+        if let (Some(remote), Some(merge)) = (remote, merge) {
+            entry = entry.with_upstream(&remote, &merge);
+        }
+        (Ok(()), Some(entry))
+    })
 }
 
 pub(crate) fn rename_branch_recorded(
@@ -350,27 +356,30 @@ pub(crate) fn rename_branch_recorded(
     old_name: &str,
     new_name: &str,
 ) -> Result<(), String> {
-    let old_ref = format!("refs/heads/{old_name}");
-    let tip = resolve_rev(path, &old_ref);
-    rename_branch_inner(path, old_name, new_name)?;
-    let entry = JournalEntry::new(
-        OperationKind::BranchRename,
-        &format!("Rename branch {old_name} to {new_name}"),
-        vec![
-            RefPosition {
-                name: old_ref,
-                before: tip.clone(),
-                after: None,
-            },
-            RefPosition {
-                name: format!("refs/heads/{new_name}"),
-                before: None,
-                after: tip,
-            },
-        ],
-    );
-    record(journals, path, entry, events);
-    Ok(())
+    recorded(journals, events, path, || {
+        let old_ref = format!("refs/heads/{old_name}");
+        let tip = resolve_rev(path, &old_ref);
+        if let Err(message) = rename_branch_inner(path, old_name, new_name) {
+            return (Err(message), None);
+        }
+        let entry = JournalEntry::new(
+            OperationKind::BranchRename,
+            &format!("Rename branch {old_name} to {new_name}"),
+            vec![
+                RefPosition {
+                    name: old_ref,
+                    before: tip.clone(),
+                    after: None,
+                },
+                RefPosition {
+                    name: format!("refs/heads/{new_name}"),
+                    before: None,
+                    after: tip,
+                },
+            ],
+        );
+        (Ok(()), Some(entry))
+    })
 }
 
 #[cfg(test)]

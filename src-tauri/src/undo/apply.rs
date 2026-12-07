@@ -143,7 +143,34 @@ fn reset_mode(kind: OperationKind) -> &'static str {
 /// Moves the checked-out branch from one recorded side to the other; redo
 /// points it at the existing commits, so nothing is re-committed and no hook runs.
 fn reset_head(repo: &str, entry: &JournalEntry, forward: bool) -> Result<(), String> {
-    move_head(repo, entry, forward, reset_mode(entry.kind))
+    let mode = reset_mode(entry.kind);
+    let Some(previous) = entry.previous_branch.as_deref() else {
+        return move_head(repo, entry, forward, mode);
+    };
+    let branch = entry
+        .head_branch
+        .as_deref()
+        .ok_or("the entry records no checked-out branch")?;
+    if forward {
+        switch(repo, branch)?;
+        move_head(repo, entry, true, mode).inspect_err(|_| {
+            let _ = switch(repo, previous);
+        })
+    } else {
+        move_head(repo, entry, false, mode)?;
+        switch(repo, previous).inspect_err(|_| {
+            let _ = move_head(repo, entry, true, mode);
+        })
+    }
+}
+
+/// Fails, touching nothing, when local changes would be overwritten.
+fn switch(repo: &str, branch: &str) -> Result<(), String> {
+    validate_ref(branch)?;
+    GitCmd::in_repo(repo)
+        .args(["switch", "--quiet", "--no-guess", branch])
+        .run()
+        .map(drop)
 }
 
 fn move_head(repo: &str, entry: &JournalEntry, forward: bool, mode: &str) -> Result<(), String> {
@@ -211,10 +238,10 @@ fn redo_hard_reset(repo: &str, entry: &mut JournalEntry) -> Result<(), String> {
         )?)
     };
     if let Err(e) = move_head(repo, entry, true, "--hard") {
-        if let Some(id) = &kept {
-            let _ = discards::delete(worktree, id);
-        }
-        return Err(e);
+        return Err(match &kept {
+            Some(id) => discards::settle_failed(worktree, id, e),
+            None => e,
+        });
     }
     if let Some(id) = &kept {
         // A missing stamp only makes a later undo refuse, never overwrite.
@@ -569,20 +596,48 @@ fn unpop_stash(repo: &str, entry: &JournalEntry) -> Result<(), String> {
             content: std::fs::read(Path::new(repo).join(&f.path)).ok(),
         })
         .collect();
+    for added in &entry.index_added {
+        check_relative(added)?;
+    }
     store_stash(repo, entry)?;
+    if let Err(e) = index_paths(
+        repo,
+        &["rm", "--cached", "--quiet", "-f"],
+        &entry.index_added,
+    ) {
+        return match drop_stash(repo, commit) {
+            Ok(()) => Err(e),
+            Err(rollback) => Err(format!("{e}; rolling back failed: {rollback}")),
+        };
+    }
     for (i, file) in entry.restore_files.iter().enumerate() {
         if let Err(e) = write_file(repo, file) {
             // The failing file may not have been touched, so its own rewrite is best effort.
             let _ = write_file(repo, &post_pop[i]);
             let restored = post_pop[..i].iter().try_for_each(|f| write_file(repo, f));
+            let staged = index_paths(repo, &["add", "-f"], &entry.index_added);
             let dropped = drop_stash(repo, commit);
-            return match restored.and(dropped) {
+            return match restored.and(staged).and(dropped) {
                 Ok(()) => Err(e),
                 Err(rollback) => Err(format!("{e}; rolling back failed: {rollback}")),
             };
         }
     }
     Ok(())
+}
+
+/// Runs a pathspec-from-stdin index command (`git rm --cached`, `git add`) over `paths`.
+fn index_paths(repo: &str, command: &[&str], paths: &[String]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let input: Vec<u8> = paths.iter().flat_map(|p| p.bytes().chain([0])).collect();
+    GitCmd::in_repo(repo)
+        .arg("--literal-pathspecs")
+        .args(command)
+        .args(["--pathspec-from-file=-", "--pathspec-file-nul"])
+        .run_with_stdin(&input)
+        .map(drop)
 }
 
 /// Writes in place (no temp file and rename) so a file the user cannot write

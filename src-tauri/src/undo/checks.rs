@@ -65,7 +65,7 @@ pub enum Verdict {
 pub fn check(entry: &JournalEntry, observation: &Observation, direction: Direction) -> Verdict {
     let refusal = stopped(observation)
         .or_else(|| ref_moved(entry, observation, direction))
-        .or_else(|| checked_out_changed(entry, observation))
+        .or_else(|| checked_out_changed(entry, observation, direction))
         .or_else(|| published(entry, observation, direction))
         .or_else(|| branch_or_tag_blocked(entry, observation, direction))
         .or_else(|| files_changed(entry, observation, direction))
@@ -109,8 +109,19 @@ fn ref_moved(
     (!moved.is_empty()).then_some(Refusal::RefMoved { refs: moved })
 }
 
-fn checked_out_changed(entry: &JournalEntry, observation: &Observation) -> Option<Refusal> {
-    let expected = entry.head_branch.as_ref()?;
+fn checked_out_changed(
+    entry: &JournalEntry,
+    observation: &Observation,
+    direction: Direction,
+) -> Option<Refusal> {
+    // A redo starts where its undo left HEAD.
+    let expected = match direction {
+        Direction::Redo => entry
+            .previous_branch
+            .as_ref()
+            .or(entry.head_branch.as_ref()),
+        Direction::Undo => entry.head_branch.as_ref(),
+    }?;
     (observation.checked_out.as_ref() != Some(expected)).then(|| Refusal::CheckedOutChanged {
         expected: expected.clone(),
         actual: observation.checked_out.clone(),
@@ -160,7 +171,8 @@ fn branch_or_tag_blocked(
     observation: &Observation,
     direction: Direction,
 ) -> Option<Refusal> {
-    if direction == Direction::Undo {
+    // A rename's new name is renamed back, carrying its commits and HEAD, not deleted.
+    if direction == Direction::Undo && entry.kind != OperationKind::BranchRename {
         // Undoing deletes every branch the operation created.
         for r in entry
             .refs

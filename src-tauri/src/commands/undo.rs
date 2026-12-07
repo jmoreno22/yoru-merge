@@ -14,7 +14,9 @@ use crate::models::undo::{
 use crate::models::RepoState;
 use crate::undo::checks::{self, AddedCommit, Direction, Observation, StoppedOperation, Verdict};
 use crate::undo::discards::{self, RestoreOutcome};
-use crate::undo::{apply, observe, JournalEntry, OperationKind, StackEvents, UndoJournals};
+use crate::undo::{
+    apply, observe, settle, JournalEntry, OperationKind, StackEvents, UndoJournal, UndoJournals,
+};
 
 const STASH_REF: &str = "refs/stash";
 
@@ -61,45 +63,56 @@ fn step(
         return failed(message);
     }
     let (outcome, event) = journals.with(Path::new(path), |journal| {
-        let entry = match direction {
-            Direction::Undo => journal.undo_top_mut(),
-            Direction::Redo => journal.redo_next_mut(),
-        };
-        let Some(entry) = entry else {
-            let reason = match direction {
-                Direction::Undo => Refusal::NothingToUndo,
-                Direction::Redo => Refusal::NothingToRedo,
-            };
-            return (UndoOutcome::Refused { reason }, None);
-        };
-        let observation = match open(path).and_then(|repo| observe(&repo, path, entry, direction)) {
-            Ok(observation) => observation,
-            Err(message) => return (failed(message), None),
-        };
-        if let Verdict::Refused(reason) = checks::check(entry, &observation, direction) {
-            return (UndoOutcome::Refused { reason }, None);
-        }
-        let applied = match direction {
-            Direction::Undo => apply::undo_step(path, entry),
-            Direction::Redo => apply::redo_step(path, entry),
-        };
-        if let Err(message) = applied {
-            return (failed(message), None);
-        }
-        let label = entry.label.clone();
-        match direction {
-            Direction::Undo => journal.step_back(),
-            Direction::Redo => journal.step_forward(),
-        };
-        (
-            UndoOutcome::Done { label },
-            Some(journal.changed_event(path)),
-        )
+        let settled = settle(journal, path);
+        let (outcome, event) = step_locked(journal, path, direction);
+        let event = event.or_else(|| settled.then(|| journal.changed_event(path)));
+        (outcome, event)
     });
     if let Some(event) = event {
         events.stack_changed(event);
     }
     outcome
+}
+
+fn step_locked(
+    journal: &mut UndoJournal,
+    path: &str,
+    direction: Direction,
+) -> (UndoOutcome, Option<UndoStackChanged>) {
+    let entry = match direction {
+        Direction::Undo => journal.undo_top_mut(),
+        Direction::Redo => journal.redo_next_mut(),
+    };
+    let Some(entry) = entry else {
+        let reason = match direction {
+            Direction::Undo => Refusal::NothingToUndo,
+            Direction::Redo => Refusal::NothingToRedo,
+        };
+        return (UndoOutcome::Refused { reason }, None);
+    };
+    let observation = match open(path).and_then(|repo| observe(&repo, path, entry, direction)) {
+        Ok(observation) => observation,
+        Err(message) => return (failed(message), None),
+    };
+    if let Verdict::Refused(reason) = checks::check(entry, &observation, direction) {
+        return (UndoOutcome::Refused { reason }, None);
+    }
+    let applied = match direction {
+        Direction::Undo => apply::undo_step(path, entry),
+        Direction::Redo => apply::redo_step(path, entry),
+    };
+    if let Err(message) = applied {
+        return (failed(message), None);
+    }
+    let label = entry.label.clone();
+    match direction {
+        Direction::Undo => journal.step_back(),
+        Direction::Redo => journal.step_forward(),
+    };
+    (
+        UndoOutcome::Done { label },
+        Some(journal.changed_event(path)),
+    )
 }
 
 fn stopped_kind(state: RepoState) -> Option<StoppedKind> {

@@ -34,7 +34,7 @@ fn pathspec_stdin(files: &[String]) -> Vec<u8> {
 }
 
 /// Split `files` into batches whose joined length stays under [`MAX_ARG_BYTES`].
-fn arg_batches(files: &[String]) -> Vec<Vec<&str>> {
+pub(crate) fn arg_batches(files: &[String]) -> Vec<Vec<&str>> {
     let mut batches: Vec<Vec<&str>> = Vec::new();
     let mut current: Vec<&str> = Vec::new();
     let mut size = 0usize;
@@ -156,29 +156,28 @@ pub(crate) fn create_commit_recorded(
     signoff: bool,
     no_verify: bool,
 ) -> Result<String, String> {
-    let tip = BranchTip::checked_out(path);
-    let sha = create_commit_inner(path, message, amend, signoff, no_verify)?;
-    if let Some(tip) = tip {
-        // Read back from the commit: an amend without a message keeps HEAD's.
-        let summary = GitCmd::in_repo(path)
-            .args(["show", "-s", "--format=%s", &sha])
-            .run()
-            .map(|s| s.trim().to_owned())
-            .unwrap_or_default();
-        let (kind, verb) = if amend {
-            (OperationKind::Amend, "Amend")
-        } else {
-            (OperationKind::Commit, "Commit")
+    undo::recorded(journals, events, path, || {
+        let tip = BranchTip::checked_out(path);
+        let sha = match create_commit_inner(path, message, amend, signoff, no_verify) {
+            Ok(sha) => sha,
+            Err(message) => return (Err(message), None),
         };
-        tip.record(
-            journals,
-            events,
-            path,
-            kind,
-            &format!("{verb} \"{summary}\""),
-        );
-    }
-    Ok(sha)
+        let entry = tip.and_then(|tip| {
+            // Read back from the commit: an amend without a message keeps HEAD's.
+            let summary = GitCmd::in_repo(path)
+                .args(["show", "-s", "--format=%s", &sha])
+                .run()
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_default();
+            let (kind, verb) = if amend {
+                (OperationKind::Amend, "Amend")
+            } else {
+                (OperationKind::Commit, "Commit")
+            };
+            tip.completed(path, kind, &format!("{verb} \"{summary}\""))
+        });
+        (Ok(sha), entry)
+    })
 }
 
 /// Every path git currently reports as dirty (tracked changes and untracked).
@@ -385,7 +384,18 @@ pub(crate) fn discard_changes_recorded(
 ) -> Result<Vec<String>, String> {
     validate_repo_path(path)?;
     validate_files(files)?;
+    undo::recorded(journals, events, path, || {
+        match discard_and_entry(path, files) {
+            Ok((discarded, entry)) => (Ok(discarded), entry),
+            Err(message) => (Err(message), None),
+        }
+    })
+}
 
+fn discard_and_entry(
+    path: &str,
+    files: &[String],
+) -> Result<(Vec<String>, Option<JournalEntry>), String> {
     let (kept, operation, kind, label) = match files {
         [] => (
             dirty_paths(path)?,
@@ -407,7 +417,7 @@ pub(crate) fn discard_changes_recorded(
         ),
     };
     if kept.is_empty() {
-        return discard_changes_inner(path, files);
+        return Ok((discard_changes_inner(path, files)?, None));
     }
 
     let worktree = Path::new(path);
@@ -419,13 +429,8 @@ pub(crate) fn discard_changes_recorded(
         },
         chrono::Utc::now(),
     )?;
-    let discarded = match discard_changes_inner(path, files) {
-        Ok(discarded) => discarded,
-        Err(message) => {
-            let _ = discards::delete(worktree, &id);
-            return Err(message);
-        }
-    };
+    let discarded = discard_changes_inner(path, files)
+        .map_err(|message| discards::settle_failed(worktree, &id, message))?;
     // A missing stamp only makes a later undo refuse, never overwrite.
     let _ = discards::record_post_fingerprints(worktree, &id);
     let entry = JournalEntry {
@@ -433,8 +438,7 @@ pub(crate) fn discard_changes_recorded(
         touched_files: undo::apply::fingerprints(path, &kept),
         ..JournalEntry::new(kind, &label, Vec::new())
     };
-    undo::record(journals, path, entry, events);
-    Ok(discarded)
+    Ok((discarded, Some(entry)))
 }
 
 #[cfg(test)]
@@ -636,6 +640,67 @@ mod discard_recording_tests {
         assert!(saved_ids(&path).is_empty(), "no folder is left behind");
         assert!(entries(&journals, &path).is_empty());
         assert!(events.all().is_empty());
+    }
+
+    /// Readable, so the discard can keep it, but not deletable, so `git clean` fails on it.
+    #[cfg(windows)]
+    fn lock_against_deleting(file: &Path) -> impl Sized {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(file)
+            .expect("lock file")
+    }
+
+    #[cfg(unix)]
+    fn lock_against_deleting(file: &Path) -> impl Sized {
+        use std::os::unix::fs::PermissionsExt;
+        struct ReadOnlyDir(std::path::PathBuf);
+        impl Drop for ReadOnlyDir {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        let dir = file.parent().expect("parent").to_path_buf();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).expect("chmod");
+        ReadOnlyDir(dir)
+    }
+
+    #[test]
+    fn a_git_failure_after_part_of_the_discard_keeps_the_saved_discard_and_points_to_it() {
+        let (_dir, path) = repo();
+        fs::write(Path::new(&path).join("a.txt"), "edited a\n").unwrap();
+        write_file(&path, "build/u.txt", "untracked\n");
+        let journals = UndoJournals::default();
+        let events = RecordedEvents::default();
+
+        let err = {
+            let _lock = lock_against_deleting(&Path::new(&path).join("build/u.txt"));
+            discard_changes_recorded(&journals, &events, &path, &[])
+                .expect_err("clean cannot remove the locked file")
+        };
+
+        assert_eq!(
+            fs::read(Path::new(&path).join("a.txt")).unwrap(),
+            b"v1\n",
+            "checkout already discarded a.txt before clean failed"
+        );
+        assert!(err.contains("Recent discards"), "{err}");
+        let ids = saved_ids(&path);
+        assert_eq!(ids.len(), 1, "the only copy of a.txt is kept");
+        assert!(entries(&journals, &path).is_empty());
+        assert_eq!(
+            crate::commands::undo::restore_saved_discard_inner(&journals, &events, &path, &ids[0]),
+            UndoOutcome::Done {
+                label: "Discard all changes".into()
+            }
+        );
+        assert_eq!(
+            fs::read(Path::new(&path).join("a.txt")).unwrap(),
+            b"edited a\n"
+        );
     }
 
     #[test]

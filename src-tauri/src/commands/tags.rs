@@ -8,7 +8,7 @@ use super::git::{
     validate_message, validate_ref, validate_remote_name, validate_repo_path, validate_revision,
     GitCmd,
 };
-use crate::undo::{record, JournalEntry, OperationKind, RefPosition, StackEvents, UndoJournals};
+use crate::undo::{recorded, JournalEntry, OperationKind, RefPosition, StackEvents, UndoJournals};
 
 fn create_tag_inner(
     path: &str,
@@ -108,25 +108,28 @@ pub(crate) fn delete_tag_recorded(
     path: &str,
     name: &str,
 ) -> Result<(), String> {
-    let refname = format!("refs/tags/{name}");
-    let object = resolve_rev(path, &refname);
-    let commit = resolve_rev(path, &format!("{refname}^{{commit}}"));
-    delete_tag_inner(path, name)?;
-    let mut entry = JournalEntry::new(
-        OperationKind::TagDelete,
-        &format!("Delete tag {name}"),
-        vec![RefPosition {
-            name: refname,
-            before: commit.clone(),
-            after: None,
-        }],
-    );
-    // A lightweight tag's object is the commit itself; only an annotated tag has one of its own.
-    if let Some(object) = object.filter(|o| Some(o) != commit.as_ref()) {
-        entry = entry.with_tag_object(&object);
-    }
-    record(journals, path, entry, events);
-    Ok(())
+    recorded(journals, events, path, || {
+        let refname = format!("refs/tags/{name}");
+        let object = resolve_rev(path, &refname);
+        let commit = resolve_rev(path, &format!("{refname}^{{commit}}"));
+        if let Err(message) = delete_tag_inner(path, name) {
+            return (Err(message), None);
+        }
+        let mut entry = JournalEntry::new(
+            OperationKind::TagDelete,
+            &format!("Delete tag {name}"),
+            vec![RefPosition {
+                name: refname,
+                before: commit.clone(),
+                after: None,
+            }],
+        );
+        // A lightweight tag's object is the commit itself; only an annotated tag has one of its own.
+        if let Some(object) = object.filter(|o| Some(o) != commit.as_ref()) {
+            entry = entry.with_tag_object(&object);
+        }
+        (Ok(()), Some(entry))
+    })
 }
 
 #[cfg(test)]

@@ -12,7 +12,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use git2::Repository;
+
+use crate::commands::git::validate_repo_path;
 use crate::models::undo::{UndoStackChanged, UndoSummary};
+use crate::models::RepoState;
 
 /// Spec §6: the last 50 undoable operations per repository.
 pub const MAX_DEPTH: usize = 50;
@@ -140,6 +144,45 @@ impl UndoJournal {
         }
     }
 
+    /// Settles a stopped entry on top of the undo half whose operation git no longer
+    /// reports as in progress, i.e. finished or aborted outside the app: it becomes
+    /// undoable when its refs moved, else it is dropped. `position` reads where a ref
+    /// is now. Returns whether the stack changed.
+    pub fn settle_pending(&mut self, position: impl Fn(&str) -> Option<String>) -> bool {
+        let Some(top) = self.cursor.checked_sub(1) else {
+            return false;
+        };
+        let entry = &mut self.entries[top];
+        if !entry.pending {
+            return false;
+        }
+        let now: Vec<Option<String>> = entry.refs.iter().map(|r| position(&r.name)).collect();
+        if entry.refs.iter().zip(&now).any(|(r, now)| *now != r.before) {
+            for (r, now) in entry.refs.iter_mut().zip(now) {
+                r.after = now;
+            }
+            entry.finalise();
+        } else {
+            self.entries.remove(top);
+            self.cursor = top;
+        }
+        true
+    }
+
+    /// Pushes an operation the app just ran. A stopped entry still on top whose
+    /// operation is no longer in progress was ended by this one (a commit or a hard
+    /// reset), which stands for it. Returns whether to tell the UI: always for a
+    /// completed operation, for a stopped one only when it cleared the redo half.
+    pub fn record(&mut self, entry: JournalEntry, stopped_now: bool) -> bool {
+        if !stopped_now && self.undo_top_mut().is_some_and(|e| e.pending) {
+            self.cursor -= 1;
+            self.entries.remove(self.cursor);
+        }
+        let tell = !entry.pending || self.cursor < self.entries.len();
+        self.push(entry);
+        tell
+    }
+
     /// Discards the stopped entry on top of the stack (abort); `false` when none is pending.
     pub fn drop_pending(&mut self) -> bool {
         if !self.entries.last().is_some_and(|e| e.pending) {
@@ -177,11 +220,51 @@ pub trait StackEvents {
 /// Records a completed operation on the stack of `path`: pushes `entry`, which clears
 /// the redo half, and emits the new labels.
 pub fn record(journals: &UndoJournals, path: &str, entry: JournalEntry, events: &impl StackEvents) {
-    let event = journals.with(Path::new(path), |j| {
-        j.push(entry);
-        j.changed_event(path)
+    recorded(journals, events, path, || ((), Some(entry)));
+}
+
+/// Runs one undoable operation on the working tree at `path` and records the entry
+/// `op` returns, if any. A stopped operation left on the stack is settled first.
+/// Everything runs under the journal lock (ADR-0001), so `op` must not lock it again.
+pub fn recorded<T>(
+    journals: &UndoJournals,
+    events: &impl StackEvents,
+    path: &str,
+    op: impl FnOnce() -> (T, Option<JournalEntry>),
+) -> T {
+    let (result, event) = journals.with(Path::new(path), |j| {
+        let mut changed = settle(j, path);
+        let (result, entry) = op();
+        if let Some(entry) = entry {
+            changed |= j.record(entry, in_progress(path));
+        }
+        (result, changed.then(|| j.changed_event(path)))
     });
-    events.stack_changed(event);
+    if let Some(event) = event {
+        events.stack_changed(event);
+    }
+    result
+}
+
+fn open(path: &str) -> Option<Repository> {
+    validate_repo_path(path).ok()?;
+    Repository::open(path).ok()
+}
+
+/// Whether git reports a merge, rebase, cherry-pick or revert as stopped at `path`.
+fn in_progress(path: &str) -> bool {
+    open(path).is_some_and(|repo| observe::stopped_operation(&repo) != RepoState::Clean)
+}
+
+/// [`UndoJournal::settle_pending`] against the repository at `path`.
+pub(crate) fn settle(journal: &mut UndoJournal, path: &str) -> bool {
+    let Some(repo) = open(path) else {
+        return false;
+    };
+    if observe::stopped_operation(&repo) != RepoState::Clean {
+        return false;
+    }
+    journal.settle_pending(|name| observe::ref_position(&repo, name))
 }
 
 #[cfg(test)]
@@ -459,6 +542,35 @@ mod tests {
                 Some(("Create branch x", OperationKind::BranchCreate)),
                 None
             )]
+        );
+    }
+
+    /// ADR-0001: reading the before-position, running git and pushing the entry are one
+    /// critical section, so an undo cannot move the branch in between.
+    #[test]
+    fn the_journal_stays_locked_from_the_start_of_an_operation_until_its_entry_is_pushed() {
+        let journals = Arc::new(UndoJournals::default());
+        let (started, operation_running) = std::sync::mpsc::channel();
+        let worker = {
+            let journals = Arc::clone(&journals);
+            std::thread::spawn(move || {
+                let events = RecordedEvents::default();
+                recorded(&journals, &events, "C:/work/a", || {
+                    started.send(()).expect("signal the start");
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    ((), Some(entry("slow operation")))
+                });
+            })
+        };
+        operation_running.recv().expect("the operation started");
+
+        let seen = journals.with(Path::new("C:/work/a"), |j| j.labels());
+
+        worker.join().expect("worker");
+        assert_eq!(
+            seen,
+            ["slow operation"],
+            "the journal was reachable while the operation ran"
         );
     }
 

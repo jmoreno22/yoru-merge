@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::commands::git::{git_path, validate_discard_id, validate_pathspec, GitCmd};
+use crate::commands::staging::arg_batches;
 use crate::models::undo::{
     DiscardOperation, DiscardPreview, DiscardTarget, NotRecoverableFile, NotRecoverableReason,
     SavedDiscardInfo,
@@ -281,6 +282,33 @@ fn write_targets(targets: &[Target]) -> Result<Vec<String>, String> {
         }
     }
     Ok(targets.iter().map(|(f, _, _)| f.path.clone()).collect())
+}
+
+/// After git failed part way: a saved discard whose kept files all still match the
+/// tree holds nothing the tree lost and is deleted; otherwise it is stamped so it can
+/// be restored, and the returned error points to it.
+pub fn settle_failed(worktree: &Path, id: &str, message: String) -> String {
+    if untouched(worktree, id).unwrap_or(false) {
+        let _ = delete(worktree, id);
+        return message;
+    }
+    // A missing stamp only makes a later restore refuse, never overwrite.
+    let _ = record_post_fingerprints(worktree, id);
+    format!("{message}\nPart of it was already discarded: a copy is kept in Recent discards.")
+}
+
+fn untouched(worktree: &Path, id: &str) -> Result<bool, String> {
+    Ok(restore_targets(worktree, id)?
+        .iter()
+        .all(|(entry, path, copy)| {
+            if entry.deleted {
+                return !path.exists();
+            }
+            matches!(
+                (Oid::hash_file(ObjectType::Blob, path), Oid::hash_file(ObjectType::Blob, copy)),
+                (Ok(now), Ok(kept)) if now == kept
+            )
+        }))
 }
 
 pub fn delete(worktree: &Path, id: &str) -> Result<(), String> {
@@ -640,18 +668,19 @@ fn tracked_among(
     repo: &str,
     files: &[String],
 ) -> Result<std::collections::HashSet<String>, String> {
-    if files.is_empty() {
-        return Ok(Default::default());
+    let mut tracked = std::collections::HashSet::new();
+    for batch in arg_batches(files) {
+        let out = GitCmd::in_repo(repo)
+            .args(["--literal-pathspecs", "ls-files", "-z", "--"])
+            .args(batch)
+            .run()?;
+        tracked.extend(
+            out.split('\0')
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned),
+        );
     }
-    let out = GitCmd::in_repo(repo)
-        .args(["--literal-pathspecs", "ls-files", "-z", "--"])
-        .args(files)
-        .run()?;
-    Ok(out
-        .split('\0')
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned)
-        .collect())
+    Ok(tracked)
 }
 
 /// Lossy name, the exact path, and whether the name was valid UTF-8.
@@ -1056,6 +1085,41 @@ mod tests {
         assert_eq!(entry["kept"], true);
         let expected = git_ok(&repo, &["hash-object", "--no-filters", "a.txt"]);
         assert_eq!(entry["post_fingerprint"], expected.as_str());
+    }
+
+    /// A build can leave more dirty paths than one Windows command line holds (~32 000 characters).
+    #[test]
+    fn a_path_list_longer_than_a_command_line_is_previewed_and_kept() {
+        let (_dir, repo) = init_repo();
+        write_file(&repo, "a.txt", "edited\n");
+        let mut names: Vec<String> = (0..1000)
+            .map(|n| format!("build/output/generated-artifact-{n:04}.txt"))
+            .collect();
+        for name in &names {
+            write_file(&repo, name, "built\n");
+        }
+        names.push("a.txt".into());
+        assert!(names.iter().map(|n| n.len() + 1).sum::<usize>() > 32 * 1024);
+        let target = DiscardTarget::Files { files: names };
+
+        assert!(preview(Path::new(&repo), &target)
+            .unwrap()
+            .not_recoverable
+            .is_empty());
+        let id = write_saved_discard(
+            Path::new(&repo),
+            DiscardOperation::DiscardAll,
+            &target,
+            noon(),
+        )
+        .unwrap();
+
+        let m = manifest(&repo, &id);
+        let kept = m["files"].as_array().unwrap();
+        assert_eq!(kept.len(), 1001);
+        let a = kept.iter().find(|f| f["path"] == "a.txt").unwrap();
+        assert_eq!(a["tracked"], true);
+        assert_eq!(kept.iter().filter(|f| f["tracked"] == true).count(), 1);
     }
 
     #[test]
