@@ -488,6 +488,7 @@ export class Toolbar {
       title: 'Force push',
       body: `Force pushing ${branch} rewrites the remote branch. --force-with-lease refuses if the remote moved since your last fetch, but anyone who already pulled it will have to reset.`,
       confirmLabel: 'Force push',
+      irreversible: true,
       tone: 'danger',
       doubleConfirm: true,
     });

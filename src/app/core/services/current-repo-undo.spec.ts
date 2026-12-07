@@ -9,13 +9,25 @@ import {
   restoreTauriEventBridge,
 } from '../../../testing/tauri-events';
 import { createTauriGitStub, type TauriGitStub } from '../../../testing/tauri-git-stub';
-import type { OperationKind, UndoStackChanged, UndoSummary } from '../models';
+import type {
+  OperationKind,
+  SavedDiscardInfo,
+  UndoStackChanged,
+  UndoSummary,
+} from '../models';
 import { CurrentRepoService } from './current-repo.service';
 import { TauriGitService } from './tauri-git.service';
 import { WorkspaceStore } from './workspace.store';
 
 const PATH_A = '/work/a';
 const PATH_B = '/work/b';
+
+const DISCARD: SavedDiscardInfo = {
+  id: '20261204T101530Z-01',
+  created_at: '2026-12-04T10:15:30Z',
+  operation: 'discard_file',
+  file_count: 1,
+};
 
 const summary = (
   undo: string | null,
@@ -147,6 +159,36 @@ describe('undo state of the open tabs', () => {
     expect(tab(PATH_A).redoKind()).toBeNull();
     expect(tab(PATH_A).undoKind()).toBe('commit');
     expect(tab(PATH_A).undoLabel()).toBe('Commit "Seed"');
+  });
+
+  it('reloads the saved discards of the tab whose undo stack changed', async () => {
+    await openBoth();
+    stub.responses['list_saved_discards'] = [DISCARD];
+
+    // A discard, or a redo of one, keeps a new saved discard.
+    await stackChanged(PATH_B, 'Discard a.ts', null, 'discard_file');
+    await vi.waitFor(() => expect(tab(PATH_B).savedDiscards()).toEqual([DISCARD]));
+
+    // Its undo uses that saved discard up.
+    stub.responses['list_saved_discards'] = [];
+    await stackChanged(PATH_B, null, 'Discard a.ts', null, 'discard_file');
+    await vi.waitFor(() => expect(tab(PATH_B).savedDiscards()).toEqual([]));
+
+    expect(
+      stub.calls
+        .filter((call) => call.command === 'list_saved_discards')
+        .map((call) => call.args),
+    ).not.toContainEqual([PATH_A]);
+  });
+
+  it('reloads the saved discards after a forced checkout, which moves no stack', async () => {
+    await open(PATH_A);
+    stub.responses['checkout_branch'] = { kind: 'success' };
+    stub.responses['list_saved_discards'] = [DISCARD];
+
+    await repo.checkoutBranchAction('main', false, true);
+
+    await vi.waitFor(() => expect(tab(PATH_A).savedDiscards()).toEqual([DISCARD]));
   });
 
   it('leaves every tab untouched when the event names a path nobody has open', async () => {

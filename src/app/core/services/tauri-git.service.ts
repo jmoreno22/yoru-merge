@@ -330,8 +330,9 @@ export class TauriGitService {
     patch: string,
     reverse: boolean,
     cached: boolean,
+    lines: number | null = null,
   ): Promise<void> {
-    return invoke<void>('apply_patch', { path, patch, reverse, cached });
+    return invoke<void>('apply_patch', { path, patch, reverse, cached, lines });
   }
 
   /** Appends `pattern` to `.gitignore` and untracks the file if it was tracked. */

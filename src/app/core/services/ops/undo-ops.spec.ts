@@ -12,6 +12,7 @@ import { PreferencesService } from '../preferences.service';
 import { TauriGitService } from '../tauri-git.service';
 import { ToastService } from '../toast.service';
 import { RepoState } from '../workspace.store';
+import { OpsRunner } from './ops-runner';
 import { UndoOps } from './undo-ops';
 
 const SHA = 'c0ffee1babe2cafe3dead4beef5f00d6ba7ba71c';
@@ -165,6 +166,23 @@ describe('UndoOps', () => {
     expect(prefs.railView()).toBe('reflog');
   });
 
+  it('an undo result replaces a stale Undo offer instead of stacking beside it', async () => {
+    TestBed.inject(OpsRunner).succeed('Committed abc1234', () => ops.undo(state));
+    stub.responses['undo'] = { kind: 'done', label: 'Commit "Fix"' };
+    await ops.undo(state);
+    expect(shown()).toHaveLength(1);
+    expect(last()?.message).toBe('Undone: Commit "Fix"');
+    expect(last()?.action).toBeUndefined();
+  });
+
+  it('a redo result replaces a stale Undo offer, keeping only its own Undo', async () => {
+    TestBed.inject(OpsRunner).succeed('Committed abc1234', () => ops.undo(state));
+    stub.responses['redo'] = { kind: 'done', label: 'Commit "Fix"' };
+    await ops.redo(state);
+    expect(shown()).toHaveLength(1);
+    expect(last()?.message).toBe('Redone: Commit "Fix"');
+  });
+
   describe('delete-both (AC-03)', () => {
     const deleteBoth = () => {
       stub.responses['undo'] = { kind: 'done', label: 'Delete branch feature/x' };
@@ -191,6 +209,24 @@ describe('UndoOps', () => {
       stub.responses['undo'] = { kind: 'done', label: 'Delete branch other' };
       await ops.undo(state);
       expect(last()?.message).toBe('Undone: Delete branch other');
+    });
+
+    it('keeps the note when the stack event already moved to the commit below', async () => {
+      deleteBoth();
+      state.undoKind.set('branch_delete');
+      // The backend emits undo-stack-changed before the command returns.
+      Object.defineProperty(stub.responses, 'undo', {
+        configurable: true,
+        enumerable: true,
+        get: () => {
+          state.undoKind.set('commit');
+          return { kind: 'done', label: 'Delete branch feature/x' };
+        },
+      });
+      await ops.undo(state);
+      expect(last()?.message).toBe(
+        'Undone: Delete branch feature/x. The remote branch origin/feature/x stays deleted.',
+      );
     });
 
     it('a refused undo keeps the note for the retry that succeeds', async () => {

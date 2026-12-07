@@ -14,6 +14,7 @@ import { TauriGitService } from '../../../core/services/tauri-git.service';
 import { DialogHost } from '../../../features/dialogs/dialog-host';
 import { DialogsService } from '../../../features/dialogs/dialogs.service';
 import { CommitComposer } from '../../../features/working-changes/commit-composer';
+import { DiscardConfirmModal } from '../../../features/working-changes/discard-confirm-modal';
 import { AppShell } from './app-shell';
 
 /**
@@ -104,6 +105,22 @@ describe('undo and redo shortcuts', () => {
   it('AC-19: Ctrl+Z and Ctrl+Y do nothing while a dialog is open', () => {
     TestBed.inject(DialogsService).openAbout();
     TestBed.tick();
+
+    press(document.body, 'z');
+    press(document.body, 'y');
+
+    expect(undo).not.toHaveBeenCalled();
+    expect(redo).not.toHaveBeenCalled();
+  });
+
+  it('AC-19: Ctrl+Z and Ctrl+Y do nothing while the discard confirm is open', async () => {
+    stub.responses['preview_discard'] = { not_recoverable: [] };
+    const modal = TestBed.createComponent(DiscardConfirmModal);
+    modal.componentRef.setInput('files', ['src/a.ts']);
+    modal.componentRef.setInput('open', true);
+    modal.detectChanges();
+    TestBed.tick();
+    await modal.whenStable();
 
     press(document.body, 'z');
     press(document.body, 'y');

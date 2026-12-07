@@ -13,6 +13,8 @@ export interface ConfirmRequest {
    * commits. For actions that rewrite someone else's history.
    */
   readonly doubleConfirm?: boolean;
+  /** The second press warns there is no undo; most destructive actions now have one. */
+  readonly irreversible?: boolean;
   /**
    * Honour the `confirmDangerous` preference. When the user has turned
    * confirmations off, a skippable request resolves `true` without a dialog.

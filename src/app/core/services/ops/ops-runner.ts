@@ -8,7 +8,7 @@ import { TauriGitService } from '../tauri-git.service';
 import { ToastService } from '../toast.service';
 
 /** One key for every undoable result, so a newer one replaces the older. */
-const UNDOABLE_TOAST_KEY = 'undo-result';
+export const UNDOABLE_TOAST_KEY = 'undo-result';
 const ACTION_TIMEOUT_MS = 10000;
 
 export interface RunOptions {

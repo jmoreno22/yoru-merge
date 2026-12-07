@@ -304,6 +304,12 @@ export class CurrentRepoService {
     await this.undoOps.undo(this.activeOrFallback());
   }
 
+  /** An undo bound to the tab active now, for a toast clicked after a tab switch. */
+  undoerForActive(): () => Promise<void> {
+    const state = this.activeOrFallback();
+    return () => this.undoOps.undo(state);
+  }
+
   async redoAction(): Promise<void> {
     await this.undoOps.redo(this.activeOrFallback());
   }
@@ -314,6 +320,10 @@ export class CurrentRepoService {
 
   deleteSavedDiscardAction(id: string): Promise<boolean> {
     return this.undoOps.deleteSavedDiscard(this.activeOrFallback(), id);
+  }
+
+  loadSavedDiscards(): Promise<void> {
+    return this.undoOps.loadSavedDiscards(this.activeOrFallback());
   }
 
   /** Remembers a delete-both so the undo toast can say the remote stays deleted. */
@@ -468,9 +478,14 @@ export class CurrentRepoService {
   /**
    * Applies a line-level patch built with `buildLinePatch`; pair it with
    * `patchApplyFlags(mode)` so stage / unstage / discard cannot be mixed up.
+   * `lines` is the selection size of a lines discard, so it is not labelled a hunk.
    */
-  applyPatchAction(patch: string, flags: PatchApplyFlags): Promise<boolean> {
-    return this.stagingOps.applyPatch(this.activeOrFallback(), patch, flags);
+  applyPatchAction(
+    patch: string,
+    flags: PatchApplyFlags,
+    lines: number | null = null,
+  ): Promise<boolean> {
+    return this.stagingOps.applyPatch(this.activeOrFallback(), patch, flags, lines);
   }
 
   discardChanges(files: string[]): Promise<string[]> {
@@ -904,6 +919,8 @@ export class CurrentRepoService {
         state.redoLabel.set(event.payload.redo_label);
         state.undoKind.set(event.payload.undo_kind);
         state.redoKind.set(event.payload.redo_kind);
+        // Whatever moved the stack may have kept or used up a saved discard.
+        void this.undoOps.loadSavedDiscards(state);
       });
       this.repoUnlisten = await listen<RepoChangedPayload>('repo-changed', (event) => {
         const state = this.workspace.findByPath(event.payload.path);

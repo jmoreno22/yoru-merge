@@ -75,7 +75,17 @@ describe('outcomeToNotice: SCR-06 refusal rows', () => {
       ctx('redo'),
     );
     expect(notice?.message).toBe(
-      "Can't undo while a cherry-pick is in progress. Continue or abort it from the banner.",
+      "Can't redo while a cherry-pick is in progress. Continue or abort it from the banner.",
+    );
+  });
+
+  it('stopped operation names the restore it refused', () => {
+    const notice = outcomeToNotice(
+      refused({ kind: 'stopped_operation', operation: 'merge' }),
+      ctx('restore', { fileCount: 2 }),
+    );
+    expect(notice?.message).toBe(
+      "Can't restore while a merge is in progress. Continue or abort it from the banner.",
     );
   });
 

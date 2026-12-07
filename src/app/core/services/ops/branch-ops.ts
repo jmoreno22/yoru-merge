@@ -54,6 +54,8 @@ export class BranchOps {
     if (!result) return null;
     if (result.kind === 'success' || result.kind === 'detached_head') {
       await this.repoOps.refreshAll(state);
+      // Not undoable, so no stack event announces the saved discard it kept.
+      if (options.force) await this.undoOps.loadSavedDiscards(state);
       this.ops.toast.success(`Switched to ${name}.`);
     } else if (result.kind === 'error') {
       this.ops.toast.error(result.message);

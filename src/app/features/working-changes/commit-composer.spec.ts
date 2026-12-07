@@ -184,4 +184,29 @@ describe('commit success toast', () => {
     ]);
     expect(bench.stub.calls.map((call) => call.command)).not.toContain('push');
   });
+
+  it('undoes the tab that made the commit, even after another tab is activated', async () => {
+    const bench = await render(false);
+    const repo = TestBed.inject(CurrentRepoService);
+    const openTab = async (path: string): Promise<void> => {
+      bench.stub.responses['open_repo'] = { ...TEST_REPO, path };
+      await repo.openRepo(path);
+      await bench.settle();
+    };
+    await openTab('/work/a');
+    repo.changes.set(workingChanges());
+    typeSubject(bench.host, 'land');
+    await bench.settle();
+    click(bench.host, 'Commit');
+    await bench.settle();
+
+    await openTab('/work/b');
+    const toast = bench.toasts.toasts().find((t) => t.message.startsWith('Committed'));
+    await toast?.action?.run();
+    await bench.settle();
+
+    expect(bench.stub.calls.filter((call) => call.command === 'undo')).toEqual([
+      { command: 'undo', args: ['/work/a'] },
+    ]);
+  });
 });

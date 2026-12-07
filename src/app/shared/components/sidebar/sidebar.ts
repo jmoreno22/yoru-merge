@@ -105,7 +105,7 @@ export class Sidebar {
     // Runs again on every tab switch because the open repository's path changes.
     effect(() => {
       if (this.service.repo()?.path)
-        untracked(() => void this.actions.loadSavedDiscards());
+        untracked(() => void this.service.loadSavedDiscards());
     });
 
     afterRenderEffect(() => {

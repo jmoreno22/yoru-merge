@@ -5,7 +5,7 @@ import {
   Injectable,
   inject,
 } from '@angular/core';
-import type { RefInfo, SavedDiscardInfo } from '../../../core/models';
+import type { RefInfo } from '../../../core/models';
 import { CurrentRepoService } from '../../../core/services/current-repo.service';
 import { messageFromUnknown } from '../../../core/services/git-auth-error';
 import { TauriGitService } from '../../../core/services/tauri-git.service';
@@ -165,24 +165,6 @@ export class RefsActions {
       createdAt: entry.created_at,
       fileCount: entry.file_count,
     });
-  }
-
-  /** Reads the active repository's saved discards into its tab state. */
-  async loadSavedDiscards(): Promise<void> {
-    const path = this.repo.repo()?.path;
-    if (!path) return;
-    let discards: SavedDiscardInfo[];
-    try {
-      discards = await this.git.listSavedDiscards(path);
-    } catch {
-      if (this.repo.repo()?.path !== path) return;
-      this.repo.savedDiscardsFailed.set(true);
-      return;
-    }
-    // The user may have switched tab while the list was on its way.
-    if (this.repo.repo()?.path !== path) return;
-    this.repo.savedDiscardsFailed.set(false);
-    this.repo.savedDiscards.set(discards);
   }
 
   /** Delete key. */
@@ -401,6 +383,7 @@ export class RefsActions {
       body: `Both ${node.branch.name} and ${remote}/${remoteBranch} are deleted. Everyone else loses the branch on their next fetch.`,
       confirmLabel: 'Delete both',
       doubleConfirm: true,
+      irreversible: true,
     });
     if (!confirmed) return;
     if (await this.repo.deleteBranchAction(node.branch.name, false)) {
@@ -475,6 +458,7 @@ export class RefsActions {
       body: `${short} is deleted on ${remote} and everyone else loses it on their next fetch. Local branches are left untouched.`,
       confirmLabel: 'Delete on remote',
       doubleConfirm: true,
+      irreversible: true,
     });
     if (confirmed) await this.repo.deleteRemoteBranchAction(remote, short);
   }
@@ -599,7 +583,6 @@ export class RefsActions {
         break;
       case 'restore':
         await this.repo.restoreSavedDiscardAction(id, fileCount);
-        await this.loadSavedDiscards();
         break;
       case 'delete':
         await this.deleteSavedDiscard(id, fileCount);
@@ -618,7 +601,6 @@ export class RefsActions {
     });
     if (!confirmed) return;
     await this.repo.deleteSavedDiscardAction(id);
-    await this.loadSavedDiscards();
   }
 
   // ── shared helpers ──────────────────────────────────────────────────────
@@ -671,6 +653,7 @@ interface DangerRequest {
   readonly body: string;
   readonly confirmLabel: string;
   readonly doubleConfirm?: boolean;
+  readonly irreversible?: boolean;
 }
 
 /** The text "Copy name" puts on the clipboard for each kind of row. */

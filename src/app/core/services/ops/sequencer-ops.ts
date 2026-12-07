@@ -156,6 +156,7 @@ export class SequencerOps {
       (path) => this.ops.git.rebaseContinue(path),
       'Rebase finished.',
       'Could not continue the rebase',
+      true,
     );
   }
 
@@ -165,6 +166,7 @@ export class SequencerOps {
       (path) => this.ops.git.rebaseSkip(path),
       'Commit skipped.',
       'Could not skip the commit',
+      true,
     );
   }
 
@@ -183,6 +185,7 @@ export class SequencerOps {
       (path) => this.ops.git.cherryPickContinue(path),
       'Cherry-pick finished.',
       'Could not continue the cherry-pick',
+      true,
     );
   }
 
@@ -201,6 +204,7 @@ export class SequencerOps {
       (path) => this.ops.git.cherryPickSkip(path),
       'Commit skipped.',
       'Could not skip the commit',
+      true,
     );
   }
 
@@ -210,6 +214,7 @@ export class SequencerOps {
       (path) => this.ops.git.revertContinue(path),
       'Revert finished.',
       'Could not continue the revert',
+      true,
     );
   }
 
@@ -228,6 +233,7 @@ export class SequencerOps {
       (path) => this.ops.git.revertSkip(path),
       'Commit skipped.',
       'Could not skip the commit',
+      true,
     );
   }
 

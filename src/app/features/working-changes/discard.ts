@@ -24,7 +24,7 @@ export function discardSummary(
   if (tracked.length === 0) {
     return {
       title: untracked.length === 1 ? 'Delete file?' : 'Delete files?',
-      body: `${plural(untracked.length, 'untracked file')} will be removed; a copy is kept in Stashes → Recent discards for 7 days.`,
+      body: `${plural(untracked.length, 'untracked file')} will be removed.`,
       confirmLabel: 'Delete',
     };
   }
@@ -41,7 +41,7 @@ export function discardSummary(
     title: 'Discard changes and delete files?',
     body:
       `Changes in ${plural(tracked.length, 'file')} will be reverted to the index and ` +
-      `${plural(untracked.length, 'untracked file')} will be removed; a copy is kept in Stashes → Recent discards for 7 days.`,
+      `${plural(untracked.length, 'untracked file')} will be removed.`,
     confirmLabel: 'Discard and delete',
   };
 }

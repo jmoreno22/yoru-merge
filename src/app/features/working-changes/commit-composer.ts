@@ -456,6 +456,7 @@ export class CommitComposer {
     // An amend with an empty composer keeps HEAD's message, by design.
     const message =
       this.amend() && isDraftEmpty(draft) ? '' : buildCommitMessage(draft);
+    const undo = this.service.undoerForActive();
     const sha = await this.runCommit(message);
     if (sha === null) return;
 
@@ -464,12 +465,12 @@ export class CommitComposer {
       return;
     }
     if (mode === 'commit-tag') this.tagDialogOpen.set(true);
-    this.announceCommit(sha);
+    this.announceCommit(sha, undo);
   }
 
   /** Push stays in the toolbar, palette and shortcut; the toast offers Undo. */
-  private announceCommit(sha: string): void {
-    this.runner.succeed(`Committed ${shortSha(sha)}`, () => this.service.undoAction());
+  private announceCommit(sha: string, undo: () => Promise<void>): void {
+    this.runner.succeed(`Committed ${shortSha(sha)}`, undo);
   }
 
   protected async confirmTag(): Promise<void> {

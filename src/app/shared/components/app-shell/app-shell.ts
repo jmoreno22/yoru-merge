@@ -1,6 +1,8 @@
 import { ChangeDetectionStrategy, Component, DestroyRef, inject } from '@angular/core';
 import { AppearanceService } from '../../../core/services/appearance.service';
 import { CurrentRepoService } from '../../../core/services/current-repo.service';
+import { EscapeRank } from '../../../core/services/escape-layers';
+import { EscapeLayersService } from '../../../core/services/escape-layers.service';
 import { PreferencesService } from '../../../core/services/preferences.service';
 import { DEFAULT_PREFERENCES } from '../../../core/services/preferences-schema';
 import { watchStartupSplash } from '../../../core/services/startup-splash';
@@ -51,6 +53,7 @@ export class AppShell {
   private readonly theme = inject(ThemeService);
   private readonly shortcuts = inject(KeyboardShortcutsService);
   private readonly dialogs = inject(DialogsService);
+  private readonly escapeLayers = inject(EscapeLayersService);
 
   constructor() {
     watchStartupSplash();
@@ -96,14 +99,14 @@ export class AppShell {
         id: 'edit.undo',
         combo: 'mod+z',
         label: 'Undo last operation',
-        when: () => this.repo.isOpen() && !this.dialogs.anyOpen(),
+        when: () => this.repo.isOpen() && !this.modalOpen(),
         run: () => void this.repo.undoAction(),
       }),
       this.shortcuts.register({
         id: 'edit.redo',
         combo: 'mod+y',
         label: 'Redo last undone operation',
-        when: () => this.repo.isOpen() && !this.dialogs.anyOpen(),
+        when: () => this.repo.isOpen() && !this.modalOpen(),
         run: () => void this.repo.redoAction(),
       }),
       this.shortcuts.register({
@@ -156,5 +159,14 @@ export class AppShell {
     inject(DestroyRef).onDestroy(() => {
       for (const off of offs) off();
     });
+  }
+
+  /**
+   * Every `yoru-dialog` registers a dialog-rank Escape layer while open. The
+   * service flag also covers a dialog requested behind `@defer` that has not
+   * rendered yet.
+   */
+  private modalOpen(): boolean {
+    return this.dialogs.anyOpen() || this.escapeLayers.has(EscapeRank.dialog);
   }
 }

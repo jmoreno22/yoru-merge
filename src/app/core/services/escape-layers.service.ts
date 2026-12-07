@@ -53,6 +53,11 @@ export class EscapeLayersService {
     };
   }
 
+  /** True while a layer of `rank` is registered, e.g. any `yoru-dialog` is open. */
+  has(rank: EscapeRankValue): boolean {
+    return this.registry.some((entry) => entry.rank === rank);
+  }
+
   /**
    * Keeps a layer registered exactly while `isOpen()` holds, and drops it when
    * the caller is destroyed: a phantom layer would swallow Escape forever.

@@ -16,9 +16,8 @@ describe('discardSummary', () => {
     const summary = discardSummary(['new.ts'], new Set(['new.ts']));
     expect(summary.title).toBe('Delete file?');
     expect(summary.body).toContain('1 untracked file');
-    expect(summary.body).toContain(
-      'will be removed; a copy is kept in Stashes → Recent discards for 7 days.',
-    );
+    // The modal adds the 7-day sentence; the summary must not say it twice.
+    expect(summary.body).toBe('1 untracked file will be removed.');
     expect(summary.confirmLabel).toBe('Delete');
   });
 

@@ -9,9 +9,14 @@ import {
   viewChild,
 } from '@angular/core';
 import { NgIcon } from '@ng-icons/core';
+import type { DiscardPreview } from '../../core/models';
 import { CurrentRepoService } from '../../core/services/current-repo.service';
 import { DiffWorkspaceService } from '../../core/services/diff-workspace.service';
+import { messageFromUnknown } from '../../core/services/git-auth-error';
+import { notRecoverableSentence } from '../../core/services/ops/not-recoverable';
 import { PreferencesService } from '../../core/services/preferences.service';
+import { TauriGitService } from '../../core/services/tauri-git.service';
+import { ToastService } from '../../core/services/toast.service';
 import {
   buildLinePatch,
   changedLineIndexes,
@@ -19,7 +24,6 @@ import {
   shortSha,
 } from '../../core/utils';
 import { absoluteTime } from '../../core/utils/relative-time';
-import { RefsActions } from '../../shared/components/sidebar/refs-actions.service';
 import type { SegmentedOption } from '../../shared/ui';
 import {
   ClipboardService,
@@ -90,8 +94,9 @@ export class DiffViewer {
   private readonly repo = inject(CurrentRepoService);
   private readonly prefs = inject(PreferencesService);
   private readonly dialogs = inject(DialogsService);
-  private readonly refs = inject(RefsActions);
   private readonly clipboard = inject(ClipboardService);
+  private readonly git = inject(TauriGitService);
+  private readonly toast = inject(ToastService);
 
   /**
    * The diff workspace is hosting this element. Its strip is the header there,
@@ -189,7 +194,6 @@ export class DiffViewer {
 
   protected async restoreSavedDiscard(id: string, fileCount: number): Promise<void> {
     await this.repo.restoreSavedDiscardAction(id, fileCount);
-    await this.refs.loadSavedDiscards();
     // A failed restore leaves the saved copy in the list, and the view with it.
     if (this.repo.savedDiscards().some((entry) => entry.id === id)) return;
     this.repo.diffSource.set({ kind: 'none' });
@@ -324,19 +328,39 @@ export class DiffViewer {
     const patch = buildLinePatch(action.fileDiff, action.hunkIndex, lines, 'discard');
     if (patch === '') return;
 
-    const what =
-      scope === 'hunk'
-        ? 'This hunk'
-        : `${lines.length} ${lines.length === 1 ? 'line' : 'lines'}`;
-    const confirmed = await this.dialogs.confirm({
-      title: 'Discard changes',
-      body: `${what} of ${action.file} will be reverted in the working tree. This cannot be undone.`,
-      confirmLabel: 'Discard',
-      tone: 'danger',
-      skippable: true,
-    });
-    if (!confirmed) return;
+    // The prompt is skippable, and the preview only feeds the prompt.
+    if (this.prefs.confirmDangerous()) {
+      const preview = await this.previewDiscard(action.file);
+      if (!preview) return;
+      const what =
+        scope === 'hunk'
+          ? 'This hunk'
+          : `${lines.length} ${lines.length === 1 ? 'line' : 'lines'}`;
+      const confirmed = await this.dialogs.confirm({
+        title: 'Discard changes',
+        body: `${what} of ${action.file} will be reverted in the working tree. A copy is kept in Stashes → Recent discards for 7 days.${notRecoverableSentence(preview.not_recoverable)}`,
+        confirmLabel: 'Discard',
+        tone: 'danger',
+      });
+      if (!confirmed) return;
+    }
 
-    await this.repo.applyPatchAction(patch, patchApplyFlags('discard'));
+    await this.repo.applyPatchAction(
+      patch,
+      patchApplyFlags('discard'),
+      scope === 'lines' ? lines.length : null,
+    );
+  }
+
+  /** Sizes are whole-file sizes, also for a hunk or lines discard (AC-09). */
+  private async previewDiscard(file: string): Promise<DiscardPreview | null> {
+    const path = this.repo.repo()?.path;
+    if (!path) return null;
+    try {
+      return await this.git.previewDiscard(path, { kind: 'files', files: [file] });
+    } catch (error: unknown) {
+      this.toast.error(messageFromUnknown(error));
+      return null;
+    }
   }
 }

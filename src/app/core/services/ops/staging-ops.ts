@@ -86,12 +86,19 @@ export class StagingOps {
     state: RepoState,
     patch: string,
     flags: PatchApplyFlags,
+    lines: number | null = null,
   ): Promise<boolean> {
     const repo = state.repo();
     if (!repo || patch.trim().length === 0) return false;
     return this.ops.run(
       async () => {
-        await this.ops.git.applyPatch(repo.path, patch, flags.reverse, flags.cached);
+        await this.ops.git.applyPatch(
+          repo.path,
+          patch,
+          flags.reverse,
+          flags.cached,
+          lines,
+        );
         await Promise.all([
           this.repoOps.refreshChanges(state),
           this.repoOps.refreshActiveDiff(state),

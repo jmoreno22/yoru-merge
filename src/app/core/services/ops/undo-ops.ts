@@ -1,10 +1,11 @@
 import { Injectable, inject } from '@angular/core';
-import type { UndoOutcome } from '../../models';
+import type { OperationKind, SavedDiscardInfo, UndoOutcome } from '../../models';
 import { messageFromUnknown } from '../git-auth-error';
 import { PreferencesService } from '../preferences.service';
 import { TauriGitService } from '../tauri-git.service';
 import { ToastService } from '../toast.service';
 import type { RepoState } from '../workspace.store';
+import { UNDOABLE_TOAST_KEY } from './ops-runner';
 import {
   outcomeToNotice,
   type UndoNoticeAction,
@@ -25,6 +26,7 @@ export class UndoOps {
 
   private revertHandler: ((sha: string) => Promise<void>) | undefined;
   private readonly deletedBoth = new WeakMap<RepoState, DeletedBoth>();
+  private readonly discardReads = new WeakMap<RepoState, number>();
 
   /** CommitActions registers the existing revert confirm; core never imports features. */
   setRevertHandler(handler: (sha: string) => Promise<void>): void {
@@ -47,15 +49,18 @@ export class UndoOps {
     return this.run(state, { command: 'redo' }, (path) => this.git.redo(path));
   }
 
-  restore(state: RepoState, id: string, fileCount: number): Promise<void> {
-    return this.run(state, { command: 'restore', fileCount }, (path) =>
+  async restore(state: RepoState, id: string, fileCount: number): Promise<void> {
+    await this.run(state, { command: 'restore', fileCount }, (path) =>
       this.git.restoreSavedDiscard(path, id),
     );
+    // Restoring a discard that is no longer on the stack emits no stack event.
+    await this.loadSavedDiscards(state);
   }
 
   async deleteSavedDiscard(state: RepoState, id: string): Promise<boolean> {
     try {
       await this.git.deleteSavedDiscard(this.pathOf(state), id);
+      await this.loadSavedDiscards(state);
       return true;
     } catch (error: unknown) {
       this.toast.error(
@@ -65,11 +70,30 @@ export class UndoOps {
     }
   }
 
+  /** Reads the tab's saved discards into it; overlapping reads keep the newest. */
+  async loadSavedDiscards(state: RepoState): Promise<void> {
+    if (!state.repo()) return;
+    const read = (this.discardReads.get(state) ?? 0) + 1;
+    this.discardReads.set(state, read);
+    let discards: SavedDiscardInfo[];
+    try {
+      discards = await this.git.listSavedDiscards(this.pathOf(state));
+    } catch {
+      if (this.discardReads.get(state) === read) state.savedDiscardsFailed.set(true);
+      return;
+    }
+    if (this.discardReads.get(state) !== read) return;
+    state.savedDiscardsFailed.set(false);
+    state.savedDiscards.set(discards);
+  }
+
   private async run(
     state: RepoState,
     base: UndoNoticeContext,
     call: (path: string) => Promise<UndoOutcome>,
   ): Promise<void> {
+    // Read before the call: the backend emits undo-stack-changed before it returns.
+    const kind = state.undoKind();
     let outcome: UndoOutcome;
     try {
       outcome = await call(this.pathOf(state));
@@ -79,9 +103,11 @@ export class UndoOps {
 
     const context: UndoNoticeContext = {
       ...base,
-      stashPop: base.command === 'undo' && state.undoKind() === 'stash_pop',
+      stashPop: base.command === 'undo' && kind === 'stash_pop',
       remoteStaysDeleted:
-        base.command === 'undo' ? this.pendingRemoteNote(state, outcome) : undefined,
+        base.command === 'undo'
+          ? this.pendingRemoteNote(state, outcome, kind)
+          : undefined,
     };
     const notice = outcomeToNotice(outcome, context);
     if (!notice) return;
@@ -90,6 +116,8 @@ export class UndoOps {
     this.toast.show({
       kind: notice.level,
       message: notice.message,
+      // A done undo, redo or restore moves the stack, so any older Undo offer is stale.
+      ...(outcome.kind === 'done' && { key: UNDOABLE_TOAST_KEY }),
       action: action && {
         label: action.label,
         run: () => this.perform(action, state, () => this.run(state, base, call)),
@@ -101,12 +129,12 @@ export class UndoOps {
   private pendingRemoteNote(
     state: RepoState,
     outcome: UndoOutcome,
+    kind: OperationKind | null,
   ): string | undefined {
     const note = this.deletedBoth.get(state);
     if (!note || outcome.kind !== 'done' || outcome.label !== note.label)
       return undefined;
-    // An unknown kind falls back to the label match: the stack event can lag the toast.
-    const kind = state.undoKind();
+    // An unknown kind (labels not read yet) falls back to the label match.
     if (kind !== null && kind !== 'branch_delete') return undefined;
     this.deletedBoth.delete(state);
     return note.remoteRef;

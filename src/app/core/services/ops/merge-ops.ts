@@ -164,7 +164,7 @@ export class MergeOps {
     );
     if (!result) return null;
     if (result.kind === 'completed') {
-      this.ops.toast.success('Merge committed.');
+      this.ops.succeed('Merge committed.', () => this.undoOps.undo(state));
     } else if (result.kind === 'conflicts') {
       this.ops.toast.warning(`Still unresolved: ${describeFiles(result.files)}.`, 8000);
     } else {

@@ -108,6 +108,18 @@ describe('DiscardConfirmModal recoverability', () => {
     expect(confirmButton(bench).disabled).toBe(false);
   });
 
+  it('says the 7-day sentence once, for a mixed and an untracked-only discard', async () => {
+    const mixed = render(CLEAN);
+    await mixed.settle();
+    expect(host(mixed).textContent?.match(/copy is kept/gi)).toHaveLength(1);
+
+    TestBed.resetTestingModule();
+    const untrackedOnly = render(CLEAN);
+    untrackedOnly.fixture.componentRef.setInput('files', ['notes.txt']);
+    await untrackedOnly.settle();
+    expect(host(untrackedOnly).textContent?.match(/copy is kept/gi)).toHaveLength(1);
+  });
+
   it('not recoverable: one row per file with its size and the reason in words', async () => {
     const bench = render({
       not_recoverable: [

@@ -94,7 +94,7 @@ function refusalNotice(reason: Refusal, context: UndoNoticeContext): UndoNotice 
       return null;
     case 'stopped_operation':
       return warn(
-        `Can't undo while a ${reason.operation.replace('_', '-')} is in progress. Continue or abort it from the banner.`,
+        `Can't ${context.command} while a ${reason.operation.replace('_', '-')} is in progress. Continue or abort it from the banner.`,
       );
     case 'ref_moved':
       return warn(`Can't ${verb}: ${list(reason.refs)} moved since then.`, REFLOG);
