@@ -198,6 +198,8 @@ pub fn diff(worktree: &Path, id: &str) -> Result<String, String> {
 /// `--no-index` prints the absolute paths it was given in the file headers; swap them for
 /// the repository-relative path so the diff reads like a stash diff. Only header lines
 /// change: a removed line that happens to start with `-- ` is content, not a header.
+/// Git drops a Unix path's leading `/` after the `a/` / `b/` prefix, so that slash is not
+/// part of what gets replaced.
 fn relative_headers(diff: &str, absolute: &[&str], rel: &str) -> String {
     let mut in_hunk = false;
     let mut out = String::with_capacity(diff.len());
@@ -210,11 +212,9 @@ fn relative_headers(diff: &str, absolute: &[&str], rel: &str) -> String {
         if in_hunk {
             out.push_str(line);
         } else {
-            out.push_str(
-                &absolute
-                    .iter()
-                    .fold(line.to_owned(), |l, a| l.replace(a, rel)),
-            );
+            out.push_str(&absolute.iter().fold(line.to_owned(), |l, a| {
+                l.replace(a.trim_start_matches('/'), rel)
+            }));
         }
     }
     out
@@ -1467,6 +1467,21 @@ mod tests {
         for leaked in [repo, &repo.replace('\\', "/"), "yoru-merge/discards"] {
             assert!(!text.contains(leaked), "{leaked} leaked: {text}");
         }
+    }
+
+    #[test]
+    fn relative_headers_keep_the_prefix_slash_for_a_unix_absolute_path() {
+        let diff = "diff --git a/tmp/r/a.txt b/tmp/r/c/a.txt\n\
+                    --- a/tmp/r/a.txt\n\
+                    +++ b/tmp/r/c/a.txt\n\
+                    @@ -1 +1 @@\n\
+                    -v1\n\
+                    +v2\n";
+
+        let text = relative_headers(diff, &["/tmp/r/a.txt", "/tmp/r/c/a.txt"], "a.txt");
+
+        assert!(text.starts_with("diff --git a/a.txt b/a.txt\n"), "{text}");
+        assert!(text.contains("--- a/a.txt\n+++ b/a.txt\n"), "{text}");
     }
 
     #[test]

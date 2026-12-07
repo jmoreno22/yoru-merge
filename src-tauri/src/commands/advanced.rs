@@ -1357,7 +1357,16 @@ mod tests {
     #[cfg(unix)]
     fn lock_against_reading(path: &Path) -> impl Sized {
         use std::os::unix::fs::PermissionsExt;
+
+        struct Unlock(std::path::PathBuf);
+        impl Drop for Unlock {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+            }
+        }
+
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        Unlock(path.to_path_buf())
     }
 
     /// `main` one commit past `init`; returns (`init` sha, `main` tip).

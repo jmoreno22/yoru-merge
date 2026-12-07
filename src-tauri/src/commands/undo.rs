@@ -947,6 +947,7 @@ mod tests {
         let events = RecordedEvents::default();
         seed(&journals, &path, entry);
         assert_eq!(undo_inner(&journals, &events, &path), done(DISCARD_ALL));
+        assert!(saved_ids(&path).is_empty(), "the undo consumed {old_id}");
         events.clear();
 
         let outcome = redo_inner(&journals, &events, &path);
@@ -956,7 +957,6 @@ mod tests {
         assert_eq!(read(&path, "new.txt"), None);
         let ids = saved_ids(&path);
         assert_eq!(ids.len(), 1, "one new saved discard: {ids:?}");
-        assert_ne!(ids[0], old_id);
         assert_eq!(
             events.all(),
             [changed(
@@ -1027,6 +1027,7 @@ mod tests {
             undo_inner(&journals, &events, &path),
             done("Reset main to abc1234")
         );
+        assert!(saved_ids(&path).is_empty(), "the undo consumed {old_id}");
 
         let outcome = redo_inner(&journals, &events, &path);
 
@@ -1036,7 +1037,6 @@ mod tests {
         assert_eq!(read(&path, "b.txt"), None);
         let ids = saved_ids(&path);
         assert_eq!(ids.len(), 1, "one new saved discard: {ids:?}");
-        assert_ne!(ids[0], old_id);
 
         assert_eq!(
             undo_inner(&journals, &events, &path),
