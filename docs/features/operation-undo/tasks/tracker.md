@@ -26,4 +26,28 @@
 | [T18](./t18-fidelity-and-safety-matrix.md) | Run the restore-fidelity and refusal matrix end to end | tests | Jhoan Moreno | M | T9, T10, T11 | done |
 | [T19](./t19-docs-and-release-checklist.md) | Document undo, the shortcuts and the release latency checks | docs | Jhoan Moreno | S | T14, T15, T16, T17, T18 | done |
 
-**Total:** 19 tasks, ~18 person-days.
+| T20 | Undo a rename of the checked-out branch (review S1) | domain | Jhoan Moreno | S | T19 | done |
+| T21 | Finalise or drop a pending entry whose stopped operation is gone (review S2) | app | Jhoan Moreno | S | T19 | done |
+| T22 | Keep the saved discard when git fails part way (review S3) | ports | Jhoan Moreno | S | T19 | done |
+| T23 | Reload Recent discards after every operation that adds or uses one (review S4) | ui | Jhoan Moreno | S | T19 | done |
+| T24 | Preview recoverability in the hunk and lines discard prompt (review S5) | ui | Jhoan Moreno | S | T19 | done |
+| T25 | Block Ctrl+Z / Ctrl+Y while any modal is open (review S6) | ui | Jhoan Moreno | S | T19 | done |
+| T26 | Read, run and record each recorded command under the journal lock (review S7) | ports | Jhoan Moreno | S | T19 | done |
+| T27 | Offer Undo after a Continue or Skip that completes the operation (review S8) | ui | Jhoan Moreno | S | T19 | done |
+| T28 | Batch the paths tracked_among hands to git ls-files (review B1) | infra | Jhoan Moreno | S | T19 | done |
+| T29 | Return to the previously checked-out branch when undoing a rebase of another branch (review B2) | app | Jhoan Moreno | S | T19 | done |
+| T30 | Unstage the files a stash pop added when undoing it (review B3) | app | Jhoan Moreno | S | T19 | done |
+| T31 | Record a lines discard as DiscardLines with its own label (review B4) | ports | Jhoan Moreno | S | T19 | done |
+| T32 | Undo the tab that made the commit from the commit toast (review F1) | ui | Jhoan Moreno | S | T19 | done |
+| T33 | Key the Undone and Redone toasts as undo-result (review F2) | app | Jhoan Moreno | S | T19 | done |
+| T34 | Read the undo kind before the call for the remote-branch note (review F3) | app | Jhoan Moreno | S | T19 | done |
+| T35 | Say the 7-day sentence once in the discard confirm (review F4) | ui | Jhoan Moreno | S | T19 | done |
+| T36 | Use the command's verb in the stopped-conflict refusal (review F5) | app | Jhoan Moreno | S | T19 | done |
+| T37 | Restore the Discard failed label (review F6) | app | Jhoan Moreno | S | T19 | dismissed |
+| T38 | Reload Recent discards after a saved discard no stack event announces (re-review R1) | app | Jhoan Moreno | S | T36 | done |
+| T39 | Drop a pending entry whose operation ended outside the app (re-review R2) | domain | Jhoan Moreno | S | T36 | done |
+| T40 | Undo a pop whose added file was unstaged since (re-review R3) | app | Jhoan Moreno | S | T36 | done |
+| T41 | Record new files a pop stages even when git pairs them as renames (re-review R4) | ports | Jhoan Moreno | S | T36 | done |
+| T42 | Offer Undo after Continue or Skip only once the repository left the operation (re-review R5) | app | Jhoan Moreno | S | T36 | done |
+
+**Total:** 42 tasks (T20–T37 are the fixes from the 2026-12-04 review; T37 dismissed by the owner, see the review record; T38–T42 are the fixes from the 2026-12-07 re-review).

@@ -385,6 +385,378 @@
         "CHANGELOG.md",
         "CONTRIBUTING.md"
       ]
+    },
+    {
+      "id": "T20",
+      "title": "Undo a rename of the checked-out branch",
+      "layer": "domain",
+      "deps": [
+        "T19"
+      ],
+      "acs": [
+        "AC-03"
+      ],
+      "dod": "Review finding S1 (docs/features/operation-undo/_review/review-2026-12-04.md): a test reproduces it red first, then passes; gate clean.",
+      "files_hint": [
+        "src-tauri/src/undo/checks.rs"
+      ]
+    },
+    {
+      "id": "T21",
+      "title": "Finalise or drop a pending entry whose stopped operation is gone",
+      "layer": "app",
+      "deps": [
+        "T19"
+      ],
+      "acs": [
+        "AC-16",
+        "AC-17"
+      ],
+      "dod": "Review finding S2 (docs/features/operation-undo/_review/review-2026-12-04.md): a test reproduces it red first, then passes; gate clean.",
+      "files_hint": [
+        "src-tauri/src/undo/mod.rs",
+        "src-tauri/src/commands/undo.rs",
+        "src-tauri/src/commands/advanced.rs"
+      ]
+    },
+    {
+      "id": "T22",
+      "title": "Keep the saved discard when git fails part way",
+      "layer": "ports",
+      "deps": [
+        "T19"
+      ],
+      "acs": [
+        "AC-08"
+      ],
+      "dod": "Review finding S3 (docs/features/operation-undo/_review/review-2026-12-04.md): a test reproduces it red first, then passes; gate clean.",
+      "files_hint": [
+        "src-tauri/src/commands/staging.rs",
+        "src-tauri/src/commands/advanced.rs",
+        "src-tauri/src/commands/branches.rs"
+      ]
+    },
+    {
+      "id": "T23",
+      "title": "Reload Recent discards after every operation that adds or uses one",
+      "layer": "ui",
+      "deps": [
+        "T19"
+      ],
+      "acs": [
+        "AC-07",
+        "AC-02b"
+      ],
+      "dod": "Review finding S4 (docs/features/operation-undo/_review/review-2026-12-04.md): a test reproduces it red first, then passes; gate clean.",
+      "files_hint": [
+        "src/app/shared/components/sidebar/sidebar.ts",
+        "src/app/shared/components/sidebar/refs-actions.service.ts"
+      ]
+    },
+    {
+      "id": "T24",
+      "title": "Preview recoverability in the hunk and lines discard prompt",
+      "layer": "ui",
+      "deps": [
+        "T19"
+      ],
+      "acs": [
+        "AC-09"
+      ],
+      "dod": "Review finding S5 (docs/features/operation-undo/_review/review-2026-12-04.md): a test reproduces it red first, then passes; gate clean.",
+      "files_hint": [
+        "src/app/features/diff-viewer/diff-viewer.ts"
+      ]
+    },
+    {
+      "id": "T25",
+      "title": "Block Ctrl+Z / Ctrl+Y while any modal is open",
+      "layer": "ui",
+      "deps": [
+        "T19"
+      ],
+      "acs": [
+        "AC-19"
+      ],
+      "dod": "Review finding S6 (docs/features/operation-undo/_review/review-2026-12-04.md): a test reproduces it red first, then passes; gate clean.",
+      "files_hint": [
+        "src/app/shared/components/app-shell/app-shell.ts"
+      ]
+    },
+    {
+      "id": "T26",
+      "title": "Read, run and record each recorded command under the journal lock",
+      "layer": "ports",
+      "deps": [
+        "T19"
+      ],
+      "acs": [
+        "AC-01",
+        "AC-02",
+        "AC-17"
+      ],
+      "dod": "Review finding S7 (docs/features/operation-undo/_review/review-2026-12-04.md): a test reproduces it red first, then passes; gate clean.",
+      "files_hint": [
+        "src-tauri/src/commands/",
+        "src-tauri/src/undo/mod.rs"
+      ]
+    },
+    {
+      "id": "T27",
+      "title": "Offer Undo after a Continue or Skip that completes the operation",
+      "layer": "ui",
+      "deps": [
+        "T19"
+      ],
+      "acs": [
+        "AC-18"
+      ],
+      "dod": "Review finding S8 (docs/features/operation-undo/_review/review-2026-12-04.md): a test reproduces it red first, then passes; gate clean.",
+      "files_hint": [
+        "src/app/core/services/ops/merge-ops.ts",
+        "src/app/core/services/ops/sequencer-ops.ts"
+      ]
+    },
+    {
+      "id": "T28",
+      "title": "Batch the paths tracked_among hands to git ls-files",
+      "layer": "infra",
+      "deps": [
+        "T19"
+      ],
+      "acs": [
+        "AC-07",
+        "AC-09"
+      ],
+      "dod": "Review finding B1 (docs/features/operation-undo/_review/review-2026-12-04.md): a test reproduces it red first, then passes; gate clean.",
+      "files_hint": [
+        "src-tauri/src/undo/discards.rs"
+      ]
+    },
+    {
+      "id": "T29",
+      "title": "Return to the previously checked-out branch when undoing a rebase of another branch",
+      "layer": "app",
+      "deps": [
+        "T19"
+      ],
+      "acs": [
+        "AC-02"
+      ],
+      "dod": "Review finding B2 (docs/features/operation-undo/_review/review-2026-12-04.md): a test reproduces it red first, then passes; gate clean.",
+      "files_hint": [
+        "src-tauri/src/commands/advanced.rs",
+        "src-tauri/src/undo/apply.rs"
+      ]
+    },
+    {
+      "id": "T30",
+      "title": "Unstage the files a stash pop added when undoing it",
+      "layer": "app",
+      "deps": [
+        "T19"
+      ],
+      "acs": [
+        "AC-04",
+        "AC-05"
+      ],
+      "dod": "Review finding B3 (docs/features/operation-undo/_review/review-2026-12-04.md): a test reproduces it red first, then passes; gate clean.",
+      "files_hint": [
+        "src-tauri/src/undo/apply.rs",
+        "src-tauri/src/commands/stash.rs"
+      ]
+    },
+    {
+      "id": "T31",
+      "title": "Record a lines discard as DiscardLines with its own label",
+      "layer": "ports",
+      "deps": [
+        "T19"
+      ],
+      "acs": [
+        "AC-18",
+        "AC-11"
+      ],
+      "dod": "Review finding B4 (docs/features/operation-undo/_review/review-2026-12-04.md): a test reproduces it red first, then passes; gate clean.",
+      "files_hint": [
+        "src-tauri/src/commands/hunks.rs",
+        "src/app/core/services/tauri-git.service.ts",
+        "src/app/features/diff-viewer/diff-viewer.ts"
+      ]
+    },
+    {
+      "id": "T32",
+      "title": "Undo the tab that made the commit from the commit toast",
+      "layer": "ui",
+      "deps": [
+        "T19"
+      ],
+      "acs": [
+        "AC-06",
+        "AC-18"
+      ],
+      "dod": "Review finding F1 (docs/features/operation-undo/_review/review-2026-12-04.md): a test reproduces it red first, then passes; gate clean.",
+      "files_hint": [
+        "src/app/features/working-changes/commit-composer.ts"
+      ]
+    },
+    {
+      "id": "T33",
+      "title": "Key the Undone and Redone toasts as undo-result",
+      "layer": "app",
+      "deps": [
+        "T19"
+      ],
+      "acs": [
+        "AC-18"
+      ],
+      "dod": "Review finding F2 (docs/features/operation-undo/_review/review-2026-12-04.md): a test reproduces it red first, then passes; gate clean.",
+      "files_hint": [
+        "src/app/core/services/ops/undo-ops.ts"
+      ]
+    },
+    {
+      "id": "T34",
+      "title": "Read the undo kind before the call for the remote-branch note",
+      "layer": "app",
+      "deps": [
+        "T19"
+      ],
+      "acs": [
+        "AC-03"
+      ],
+      "dod": "Review finding F3 (docs/features/operation-undo/_review/review-2026-12-04.md): a test reproduces it red first, then passes; gate clean.",
+      "files_hint": [
+        "src/app/core/services/ops/undo-ops.ts"
+      ]
+    },
+    {
+      "id": "T35",
+      "title": "Say the 7-day sentence once in the discard confirm",
+      "layer": "ui",
+      "deps": [
+        "T19"
+      ],
+      "acs": [
+        "AC-09"
+      ],
+      "dod": "Review finding F4 (docs/features/operation-undo/_review/review-2026-12-04.md): a test reproduces it red first, then passes; gate clean.",
+      "files_hint": [
+        "src/app/features/working-changes/discard.ts",
+        "src/app/features/working-changes/discard-confirm-modal.html"
+      ]
+    },
+    {
+      "id": "T36",
+      "title": "Use the command's verb in the stopped-conflict refusal",
+      "layer": "app",
+      "deps": [
+        "T19"
+      ],
+      "acs": [
+        "AC-16"
+      ],
+      "dod": "Review finding F5 (docs/features/operation-undo/_review/review-2026-12-04.md): a test reproduces it red first, then passes; gate clean.",
+      "files_hint": [
+        "src/app/core/services/ops/undo-notice.ts"
+      ]
+    },
+    {
+      "id": "T37",
+      "title": "Restore the Discard failed label",
+      "layer": "app",
+      "deps": [
+        "T19"
+      ],
+      "acs": [
+        "AC-08"
+      ],
+      "dod": "Review finding F6 (docs/features/operation-undo/_review/review-2026-12-04.md): a test reproduces it red first, then passes; gate clean.",
+      "files_hint": [
+        "src/app/core/services/ops/staging-ops.ts"
+      ]
+    },
+    {
+      "id": "T38",
+      "title": "Reload Recent discards after a saved discard no stack event announces",
+      "layer": "app",
+      "deps": [
+        "T36"
+      ],
+      "acs": [
+        "AC-08",
+        "AC-02b",
+        "AC-07"
+      ],
+      "dod": "Re-review finding R1 (docs/features/operation-undo/_review/review-2026-12-07.md): a test reproduces it red first, then passes; gate clean.",
+      "files_hint": [
+        "src/app/core/services/ops/staging-ops.ts",
+        "src/app/core/services/ops/sequencer-ops.ts",
+        "src/app/core/services/ops/branch-ops.ts"
+      ]
+    },
+    {
+      "id": "T39",
+      "title": "Drop a pending entry whose operation ended outside the app",
+      "layer": "domain",
+      "deps": [
+        "T36"
+      ],
+      "acs": [
+        "AC-06",
+        "AC-15"
+      ],
+      "dod": "Re-review finding R2 (docs/features/operation-undo/_review/review-2026-12-07.md): a test reproduces it red first, then passes; gate clean.",
+      "files_hint": [
+        "src-tauri/src/undo/mod.rs"
+      ]
+    },
+    {
+      "id": "T40",
+      "title": "Undo a pop whose added file was unstaged since",
+      "layer": "app",
+      "deps": [
+        "T36"
+      ],
+      "acs": [
+        "AC-04",
+        "AC-17"
+      ],
+      "dod": "Re-review finding R3 (docs/features/operation-undo/_review/review-2026-12-07.md): a test reproduces it red first, then passes; gate clean.",
+      "files_hint": [
+        "src-tauri/src/undo/apply.rs"
+      ]
+    },
+    {
+      "id": "T41",
+      "title": "Record new files a pop stages even when git pairs them as renames",
+      "layer": "ports",
+      "deps": [
+        "T36"
+      ],
+      "acs": [
+        "AC-04",
+        "AC-05"
+      ],
+      "dod": "Re-review finding R4 (docs/features/operation-undo/_review/review-2026-12-07.md): a test reproduces it red first, then passes; gate clean.",
+      "files_hint": [
+        "src-tauri/src/commands/stash.rs"
+      ]
+    },
+    {
+      "id": "T42",
+      "title": "Offer Undo after Continue or Skip only once the repository left the operation",
+      "layer": "app",
+      "deps": [
+        "T36"
+      ],
+      "acs": [
+        "AC-18"
+      ],
+      "dod": "Re-review finding R5 (docs/features/operation-undo/_review/review-2026-12-07.md): a test reproduces it red first, then passes; gate clean.",
+      "files_hint": [
+        "src/app/core/services/ops/sequencer-ops.ts"
+      ]
     }
   ]
 }

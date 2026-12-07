@@ -119,7 +119,7 @@ C
 
 | State | Trigger (contract) | Message | Action → |
 |---|---|---|---|
-| stopped operation | `stopped_operation` (AC-16) | "Can't undo while a <operation> is in progress. Continue or abort it from the banner." | none — SCR-10 is already on screen |
+| stopped operation | `stopped_operation` (AC-16) | "Can't <undo\|redo\|restore> while a <operation> is in progress. Continue or abort it from the banner." | none — SCR-10 is already on screen |
 | ref moved | `ref_moved` (AC-15, AC-05b) | "Can't <undo\|redo>: <refs> moved since then." | **Open Reflog** → SCR-09 |
 | checked-out changed | `checked_out_changed` (AC-15, AC-05b) | "Can't <undo\|redo>: <actual \| a detached HEAD> is checked out, not <expected>." | **Open Reflog** → SCR-09 |
 | published, revertible | `published`, `can_revert` (AC-14) | "Can't undo: <n> commits are already published." | **Revert…** → SCR-03 revert confirm, when `commits.length === 1`; otherwise **Open Reflog** (see Ledger L1) |
