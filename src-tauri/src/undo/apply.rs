@@ -602,7 +602,7 @@ fn unpop_stash(repo: &str, entry: &JournalEntry) -> Result<(), String> {
     store_stash(repo, entry)?;
     if let Err(e) = index_paths(
         repo,
-        &["rm", "--cached", "--quiet", "-f"],
+        &["rm", "--cached", "--quiet", "-f", "--ignore-unmatch"],
         &entry.index_added,
     ) {
         return match drop_stash(repo, commit) {

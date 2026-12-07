@@ -505,6 +505,49 @@ fn a_stash_pop_with_a_new_staged_file_round_trips() {
     });
 }
 
+#[test]
+fn a_stash_pop_whose_new_file_was_unstaged_since_is_still_undone() {
+    let (_dir, path) = repo();
+    write_file(
+        &path,
+        "n.txt",
+        "new and staged
+",
+    );
+    git_ok(&path, &["add", "n.txt"]);
+    git_ok(&path, &["stash", "push", "-m", "wip"]);
+    let (journals, events) = (UndoJournals::default(), RecordedEvents::default());
+    stash_apply_recorded(&journals, &events, &path, 0, true).expect("pop");
+    git_ok(&path, &["restore", "--staged", "n.txt"]);
+
+    assert_eq!(
+        undo_inner(&journals, &events, &path),
+        done("Pop stash \"On main: wip\"")
+    );
+    assert!(!Path::new(&path).join("n.txt").exists());
+}
+
+#[test]
+fn a_stash_pop_of_a_new_file_git_pairs_with_a_staged_deletion_round_trips() {
+    round_trip(true, |path| {
+        let body = "one
+two
+three
+four
+five
+";
+        write_file(path, "old.txt", body);
+        git_ok(path, &["add", "old.txt"]);
+        git_ok(path, &["commit", "-q", "-m", "old"]);
+        write_file(path, "new.txt", body);
+        git_ok(path, &["add", "new.txt"]);
+        git_ok(path, &["stash", "push", "-m", "wip"]);
+        git_ok(path, &["rm", "-q", "old.txt"]);
+        let op: Op = Box::new(|j, e, p| stash_apply_recorded(j, e, p, 0, true).expect("pop"));
+        ("Pop stash \"On main: wip\"".into(), op)
+    });
+}
+
 fn discard(files: &'static [&'static str]) -> Op {
     Box::new(move |j, e, p| {
         discard_changes_recorded(j, e, p, &names(files)).expect("discard");
@@ -697,19 +740,16 @@ fn a_stopped_merge_committed_from_the_composer_never_blocks_the_stack() {
 }
 
 #[test]
-fn a_stopped_merge_committed_in_a_terminal_is_undone_as_the_merge() {
-    let (_dir, path, journals, events, before) = stopped_recorded_merge();
+fn a_stopped_merge_committed_in_a_terminal_leaves_the_stack_and_the_commit() {
+    let (_dir, path, journals, events, _) = stopped_recorded_merge();
     git_ok(&path, &["commit", "--no-edit"]);
+    let merged = sha(&path, "main");
 
-    assert_eq!(
-        undo_inner(&journals, &events, &path),
-        done("Merge feature into main")
-    );
-    assert_eq!(sha(&path, "main"), before);
     assert_eq!(
         undo_inner(&journals, &events, &path),
         done("Create branch topic")
     );
+    assert_eq!(sha(&path, "main"), merged);
 }
 
 #[test]
@@ -724,9 +764,31 @@ fn a_stopped_merge_aborted_in_a_terminal_leaves_the_stack() {
 }
 
 #[test]
+fn a_stopped_merge_aborted_in_a_terminal_never_adopts_the_commits_made_after() {
+    let (_dir, path, journals, events, _) = stopped_recorded_merge();
+    git_ok(&path, &["merge", "--abort"]);
+    write_file(
+        &path,
+        "later.txt",
+        "made in a terminal
+",
+    );
+    git_ok(&path, &["add", "later.txt"]);
+    git_ok(&path, &["commit", "-q", "-m", "terminal work"]);
+    let terminal = sha(&path, "main");
+
+    assert_eq!(
+        undo_inner(&journals, &events, &path),
+        done("Create branch topic")
+    );
+    assert_eq!(sha(&path, "main"), terminal);
+}
+
+#[test]
 fn a_stopped_merge_finished_in_a_terminal_is_settled_before_the_next_operation_is_recorded() {
-    let (_dir, path, journals, events, before) = stopped_recorded_merge();
+    let (_dir, path, journals, events, _) = stopped_recorded_merge();
     git_ok(&path, &["commit", "--no-edit"]);
+    let merged = sha(&path, "main");
     create_branch_recorded(&journals, &events, &path, "other", None, false).expect("create");
 
     assert_eq!(
@@ -735,13 +797,9 @@ fn a_stopped_merge_finished_in_a_terminal_is_settled_before_the_next_operation_i
     );
     assert_eq!(
         undo_inner(&journals, &events, &path),
-        done("Merge feature into main")
-    );
-    assert_eq!(sha(&path, "main"), before);
-    assert_eq!(
-        undo_inner(&journals, &events, &path),
         done("Create branch topic")
     );
+    assert_eq!(sha(&path, "main"), merged);
 }
 
 #[test]

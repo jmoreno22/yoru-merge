@@ -144,28 +144,21 @@ impl UndoJournal {
         }
     }
 
-    /// Settles a stopped entry on top of the undo half whose operation git no longer
-    /// reports as in progress, i.e. finished or aborted outside the app: it becomes
-    /// undoable when its refs moved, else it is dropped. `position` reads where a ref
-    /// is now. Returns whether the stack changed.
-    pub fn settle_pending(&mut self, position: impl Fn(&str) -> Option<String>) -> bool {
+    /// Drops a stopped entry on top of the undo half whose operation git no longer
+    /// reports as in progress, i.e. finished or aborted outside the app. An abort
+    /// leaves no trace in the branch reflog, so "finished there" cannot be told from
+    /// "aborted, then other work committed there", and adopting the branch's new
+    /// position would let an undo reset that other work away. Returns whether the
+    /// stack changed.
+    pub fn settle_pending(&mut self) -> bool {
         let Some(top) = self.cursor.checked_sub(1) else {
             return false;
         };
-        let entry = &mut self.entries[top];
-        if !entry.pending {
+        if !self.entries[top].pending {
             return false;
         }
-        let now: Vec<Option<String>> = entry.refs.iter().map(|r| position(&r.name)).collect();
-        if entry.refs.iter().zip(&now).any(|(r, now)| *now != r.before) {
-            for (r, now) in entry.refs.iter_mut().zip(now) {
-                r.after = now;
-            }
-            entry.finalise();
-        } else {
-            self.entries.remove(top);
-            self.cursor = top;
-        }
+        self.entries.remove(top);
+        self.cursor = top;
         true
     }
 
@@ -264,7 +257,7 @@ pub(crate) fn settle(journal: &mut UndoJournal, path: &str) -> bool {
     if observe::stopped_operation(&repo) != RepoState::Clean {
         return false;
     }
-    journal.settle_pending(|name| observe::ref_position(&repo, name))
+    journal.settle_pending()
 }
 
 #[cfg(test)]

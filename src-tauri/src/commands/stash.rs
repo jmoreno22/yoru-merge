@@ -196,7 +196,14 @@ fn stash_paths(path: &str, index: u32) -> Result<Vec<String>, String> {
 /// Paths staged as new files right now.
 fn staged_additions(path: &str) -> Result<Vec<String>, String> {
     let listed = GitCmd::in_repo(path)
-        .args(["diff", "--cached", "--name-only", "-z", "--diff-filter=A"])
+        .args([
+            "diff",
+            "--cached",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--diff-filter=A",
+        ])
         .run()?;
     Ok(listed
         .split('\0')

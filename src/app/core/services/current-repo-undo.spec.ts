@@ -191,6 +191,50 @@ describe('undo state of the open tabs', () => {
     await vi.waitFor(() => expect(tab(PATH_A).savedDiscards()).toEqual([DISCARD]));
   });
 
+  // A failed git step or a hard reset on a detached HEAD keeps a saved discard
+  // but records nothing, so no stack event announces it.
+  const keptWithoutEvent: ReadonlyArray<{
+    readonly name: string;
+    readonly command: string;
+    readonly response?: unknown;
+    readonly run: () => Promise<unknown>;
+  }> = [
+    {
+      name: 'a discard that failed part way',
+      command: 'discard_changes',
+      run: () => repo.discardChanges(['a.txt']),
+    },
+    {
+      name: 'a hunk discard that failed',
+      command: 'apply_patch',
+      run: () => repo.applyPatchAction('patch', { reverse: true, cached: false }),
+    },
+    {
+      name: 'a hard reset that recorded nothing',
+      command: 'reset_to_commit',
+      response: { kind: 'reset', mode: 'hard' },
+      run: () => repo.resetToCommitAction('abc1234', 'hard'),
+    },
+    {
+      name: 'a forced checkout that failed part way',
+      command: 'checkout_branch',
+      run: () => repo.checkoutBranchAction('main', false, true),
+    },
+  ];
+
+  for (const path of keptWithoutEvent) {
+    it(`reloads the saved discards after ${path.name}`, async () => {
+      await open(PATH_A);
+      if (path.response === undefined) delete stub.responses[path.command];
+      else stub.responses[path.command] = path.response;
+      stub.responses['list_saved_discards'] = [DISCARD];
+
+      await path.run();
+
+      await vi.waitFor(() => expect(tab(PATH_A).savedDiscards()).toEqual([DISCARD]));
+    });
+  }
+
   it('leaves every tab untouched when the event names a path nobody has open', async () => {
     await openBoth();
 

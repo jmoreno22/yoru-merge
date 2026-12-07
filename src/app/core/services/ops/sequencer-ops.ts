@@ -134,6 +134,9 @@ export class SequencerOps {
         errorSignal: state.advancedOpError,
       },
     );
+    // A hard reset keeps a saved discard even when it fails or records nothing
+    // (detached HEAD), so no stack event announces it.
+    if (mode === 'hard') await this.undoOps.loadSavedDiscards(state);
     if (!result) return null;
     if (result.kind === 'reset') {
       this.ops.succeed(
@@ -303,8 +306,11 @@ export class SequencerOps {
       errorSignal: state.advancedOpError,
     });
     if (!result) return null;
-    this.reportOutcome(result, success, state, undoable);
     await this.repoOps.refreshAll(state);
+    // A rebase that stops again at an edit step still reports `completed`, and
+    // the backend only records it once git leaves the operation.
+    const finished = state.repoState().state === 'clean';
+    this.reportOutcome(result, success, state, undoable && finished);
     return result;
   }
 

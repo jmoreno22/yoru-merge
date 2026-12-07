@@ -90,7 +90,7 @@ export class StagingOps {
   ): Promise<boolean> {
     const repo = state.repo();
     if (!repo || patch.trim().length === 0) return false;
-    return this.ops.run(
+    const applied = await this.ops.run(
       async () => {
         await this.ops.git.applyPatch(
           repo.path,
@@ -119,12 +119,16 @@ export class StagingOps {
           : {}),
       },
     );
+    // A git step that fails part way still keeps a saved discard, and a failure
+    // records nothing, so no stack event announces it.
+    if (flags.reverse && !flags.cached) await this.undoOps.loadSavedDiscards(state);
+    return applied;
   }
 
   async discard(state: RepoState, files: readonly string[]): Promise<string[]> {
     const repo = state.repo();
     if (!repo || files.length === 0) return [];
-    return this.ops.run(
+    const discarded = await this.ops.run(
       async () => {
         const discarded = await this.ops.git.discardChanges(repo.path, [...files]);
         await this.repoOps.refreshFor(state, WORKING_TREE);
@@ -141,6 +145,8 @@ export class StagingOps {
         undo: () => this.undoOps.undo(state),
       },
     );
+    await this.undoOps.loadSavedDiscards(state);
+    return discarded;
   }
 
   /**

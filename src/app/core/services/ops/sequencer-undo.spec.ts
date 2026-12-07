@@ -7,7 +7,7 @@ import {
   createTauriGitStub,
   type TauriGitStub,
 } from '../../../../testing/tauri-git-stub';
-import type { SequencerResult } from '../../models';
+import { CLEAN_REPO_STATE, type SequencerResult } from '../../models';
 import { TauriGitService } from '../tauri-git.service';
 import { ToastService } from '../toast.service';
 import { RepoState } from '../workspace.store';
@@ -58,6 +58,19 @@ describe('finishing a stopped operation', () => {
       ]);
     });
   }
+
+  it('a rebase continue that stops again at an edit step offers no Undo', async () => {
+    stub.responses['rebase_continue'] = COMPLETED;
+    stub.responses['get_repo_state'] = {
+      ...CLEAN_REPO_STATE,
+      state: 'rebasing',
+      rebase_step: 2,
+      rebase_total: 3,
+    };
+    await TestBed.inject(SequencerOps).rebaseContinue(state);
+
+    expect(last()?.action).toBeUndefined();
+  });
 
   it('merge continue: the "Merge committed." toast offers Undo', async () => {
     stub.responses['merge_continue'] = COMPLETED;
