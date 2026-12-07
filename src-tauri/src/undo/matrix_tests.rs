@@ -528,6 +528,42 @@ fn a_stash_pop_whose_new_file_was_unstaged_since_is_still_undone() {
 }
 
 #[test]
+#[allow(clippy::permissions_set_readonly_false)]
+fn a_failed_pop_undo_leaves_a_file_the_user_unstaged_unstaged() {
+    let (_dir, path) = repo();
+    write_file(
+        &path,
+        "n.txt",
+        "new and staged
+",
+    );
+    git_ok(&path, &["add", "n.txt"]);
+    write_file(
+        &path,
+        "a.txt",
+        "edited in the stash
+",
+    );
+    git_ok(&path, &["stash", "push", "-m", "wip"]);
+    let (journals, events) = (UndoJournals::default(), RecordedEvents::default());
+    stash_apply_recorded(&journals, &events, &path, 0, true).expect("pop");
+    git_ok(&path, &["restore", "--staged", "n.txt"]);
+    let locked = Path::new(&path).join("a.txt");
+    let mut perms = std::fs::metadata(&locked)
+        .expect("stat a.txt")
+        .permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&locked, perms.clone()).expect("lock a.txt");
+
+    let result = undo_inner(&journals, &events, &path);
+
+    perms.set_readonly(false);
+    std::fs::set_permissions(&locked, perms).expect("unlock a.txt");
+    assert!(matches!(result, UndoOutcome::Failed { .. }), "{result:?}");
+    assert_eq!(git_ok(&path, &["diff", "--cached", "--name-only"]), "");
+}
+
+#[test]
 fn a_stash_pop_of_a_new_file_git_pairs_with_a_staged_deletion_round_trips() {
     round_trip(true, |path| {
         let body = "one

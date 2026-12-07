@@ -599,6 +599,14 @@ fn unpop_stash(repo: &str, entry: &JournalEntry) -> Result<(), String> {
     for added in &entry.index_added {
         check_relative(added)?;
     }
+    // The user may have unstaged some since, and a rollback must not stage them again.
+    let staged = crate::commands::stash::staged_additions(repo)?;
+    let still_staged: Vec<String> = entry
+        .index_added
+        .iter()
+        .filter(|added| staged.contains(added))
+        .cloned()
+        .collect();
     store_stash(repo, entry)?;
     if let Err(e) = index_paths(
         repo,
@@ -615,7 +623,7 @@ fn unpop_stash(repo: &str, entry: &JournalEntry) -> Result<(), String> {
             // The failing file may not have been touched, so its own rewrite is best effort.
             let _ = write_file(repo, &post_pop[i]);
             let restored = post_pop[..i].iter().try_for_each(|f| write_file(repo, f));
-            let staged = index_paths(repo, &["add", "-f"], &entry.index_added);
+            let staged = index_paths(repo, &["add", "-f"], &still_staged);
             let dropped = drop_stash(repo, commit);
             return match restored.and(staged).and(dropped) {
                 Ok(()) => Err(e),
