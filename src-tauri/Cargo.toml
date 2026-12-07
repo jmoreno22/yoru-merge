@@ -32,7 +32,7 @@ git2 = { version = "0.21", default-features = false }
 # `notify` itself comes from the debouncer so both always agree on a version.
 notify-debouncer-full = "0.7"
 tempfile = "3"
-tauri-plugin-updater = "2.11.0"
+tauri-plugin-updater = "2.14"
 tauri-plugin-process = "2.3.1"
 
 [dev-dependencies]
